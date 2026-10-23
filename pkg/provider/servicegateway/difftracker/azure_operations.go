@@ -188,10 +188,10 @@ func (dt *DiffTracker) deleteLB(ctx context.Context, serviceName string) error {
 	return nil
 }
 
-func withNATGatewayETag(ctx context.Context, natGatewayName string, etag *string) (context.Context, error) {
-	// A retried PUT can hide an applied link behind a later 412.
+func withNATGatewayETag(ctx context.Context, resource string, etag *string) (context.Context, error) {
+	// A retried PUT can hide a successful write behind a later 412.
 	ctx = policy.WithRetryOptions(ctx, policy.RetryOptions{MaxRetries: -1})
-	return withResourceETag(ctx, fmt.Sprintf("BYO NAT Gateway %q", natGatewayName), etag)
+	return withResourceETag(ctx, resource, etag)
 }
 
 func withResourceETag(ctx context.Context, resource string, etag *string) (context.Context, error) {
@@ -329,7 +329,7 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 	if linked := natGatewayServiceGatewayID(natGateway); linked != "" && strings.EqualFold(linked, dt.config.ServiceGatewayResourceID()) {
 		updateCtx := ctx
 		if !managed {
-			updateCtx, err = withNATGatewayETag(ctx, natGatewayName, natGateway.Etag)
+			updateCtx, err = withNATGatewayETag(ctx, fmt.Sprintf("BYO NAT Gateway %q", natGatewayName), natGateway.Etag)
 			if err != nil {
 				return exists, canManage, err
 			}

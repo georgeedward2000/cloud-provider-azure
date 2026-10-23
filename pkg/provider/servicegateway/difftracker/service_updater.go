@@ -308,6 +308,7 @@ func (s *ServiceUpdater) processBatch() {
 				continue
 			}
 			opState.State = StateCreationInProgress
+			opState.InFlightState = StateCreationInProgress
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config
 			opState.InFlightConfig = &configSnapshot
@@ -340,6 +341,7 @@ func (s *ServiceUpdater) processBatch() {
 			if s.retryGate(serviceName, opState) {
 				continue
 			}
+			opState.InFlightState = StateDeletionInProgress
 			opState.OperationStartedAt = time.Now()
 			workToDo = append(workToDo, workItem{serviceName, opState.Config, StateDeletionInProgress, opState.CorrelationID, opState.TriggeringPodNamespace, opState.TriggeringPodName})
 
@@ -347,6 +349,8 @@ func (s *ServiceUpdater) processBatch() {
 			if s.retryGate(serviceName, opState) {
 				continue
 			}
+			opState.EgressConfigDirty = false
+			opState.InFlightState = StateUpdateInProgress
 			// Snapshot the desired config so OnServiceCreationComplete can detect drift.
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config
@@ -406,9 +410,10 @@ func (s *ServiceUpdater) processBatch() {
 					if cfg.IsInbound {
 						s.updateInboundService(serviceName, cfg.InboundConfig, corrID)
 					} else {
-						s.logger.Info("Skipped outbound service update; egress identities cannot be updated in place", "serviceUID", serviceName)
-						recordOutboundServiceUpdateSkipped()
-						s.onComplete(serviceName, true, nil)
+						ctx, cancel := context.WithTimeout(s.ctx, getNRPOperationTimeout())
+						defer cancel()
+						err := s.diffTracker.reconcileEgressConfig(ctx, serviceName)
+						s.onComplete(serviceName, err == nil, err)
 					}
 				})
 			}(work.serviceName, work.config, work.correlationID)
@@ -696,7 +701,7 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 			return
 		}
 		// Recorded IDs include ambiguous writes, so every attempt must reassert the link.
-		linkCtx, err := withNATGatewayETag(ctx, parsed.Name, byoNATGateway.Etag)
+		linkCtx, err := withNATGatewayETag(ctx, fmt.Sprintf("BYO NAT Gateway %q", parsed.Name), byoNATGateway.Etag)
 		if err != nil {
 			s.onComplete(serviceName, false, err)
 			return

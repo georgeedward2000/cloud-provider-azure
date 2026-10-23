@@ -98,6 +98,88 @@ func TestPodInformerSameRawIdentityHasIndependentDrain(t *testing.T) {
 	}
 }
 
+func TestSetUpPodInformerEgressIdleUsesTheCompleteCurrentCache(t *testing.T) {
+	serviceName := outboundServiceName("payments")
+	first := egressIdleTestPod("a", "payments", "12")
+	second := egressIdleTestPod("b", "PAYMENTS", "20")
+	second.Status.PodIP, second.Status.PodIPs = "10.0.0.3", []v1.PodIP{{IP: "10.0.0.3"}}
+	first.Finalizers = []string{ServiceGatewayPodCleanupFinalizer}
+	second.Finalizers = []string{ServiceGatewayPodCleanupFinalizer}
+	kube := fake.NewSimpleClientset(first, second)
+	listVersions := make(chan string, 4)
+	kube.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		list, ok := action.(interface{ GetListOptions() metav1.ListOptions })
+		if !ok {
+			t.Errorf("pod list action does not expose its options: %T", action)
+		} else {
+			select {
+			case listVersions <- list.GetListOptions().ResourceVersion:
+			default:
+			}
+		}
+		return false, nil, nil
+	})
+	dt := newTestDiffTracker()
+	dt.kubeClient = kube
+	dt.NRPResources.NATGateways.Insert(serviceName)
+	// Pause one handler without blocking the startup finalizer scan's Pod LIST.
+	unlock, err := dt.lockPodFinalizer(context.Background(), "test/b")
+	if !assert.NoError(t, err) {
+		return
+	}
+	unblock := sync.OnceFunc(unlock)
+	defer unblock()
+	stop := make(chan struct{})
+	defer close(stop)
+	done := make(chan error, 1)
+	go func() { done <- dt.SetUpPodInformer(stop) }()
+	if !assert.Eventually(t, func() bool {
+		dt.mu.Lock()
+		defer dt.mu.Unlock()
+		guard := dt.podFinalizerGuards["test/b"]
+		return guard != nil && guard.users == 2
+	}, 5*time.Second, time.Millisecond, "pod handler did not reach the finalizer guard") {
+		return
+	}
+	select {
+	case err := <-done:
+		assert.NoError(t, err, "configuration indexing must not wait on every pod's API handler")
+	case <-time.After(5 * time.Second):
+		t.Fatal("pod informer startup waited on the blocked handler")
+	}
+	select {
+	case version := <-listVersions:
+		assert.Empty(t, version, "initial configuration membership must use a consistent list")
+	default:
+		t.Fatal("no initial pod list was observed")
+	}
+	dt.mu.Lock()
+	assert.False(t, dt.egressVotesReady, "a partial initial handler batch must not enable configuration")
+	assert.Equal(t, serviceName, dt.egressVotes.byPod["test/b"].Identity, "record a pod's vote before its API work")
+	assert.Empty(t, dt.pendingServiceOps, "no configuration update may be queued before all initial votes arrive")
+	dt.mu.Unlock()
+	unblock()
+	assert.Eventually(t, func() bool {
+		dt.mu.Lock()
+		defer dt.mu.Unlock()
+		_, voteErr := dt.egressVotes.agreed(serviceName)
+		return dt.egressVotesReady && errors.Is(voteErr, errEgressConfigConflict)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	current, err := kube.CoreV1().Pods("test").Get(context.Background(), "b", metav1.GetOptions{})
+	assert.NoError(t, err)
+	current.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = "12"
+	_, err = kube.CoreV1().Pods("test").Update(context.Background(), current, metav1.UpdateOptions{})
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		dt.mu.Lock()
+		defer dt.mu.Unlock()
+		config, voteErr := dt.egressVotes.agreed(serviceName)
+		return voteErr == nil && config.IdleTimeoutMinutes == 12 &&
+			dt.egressVotes.byIdentity[serviceName].pods == 2
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
 // TestPodInformerAddPod tests the podInformerAddPod function
 func TestPodInformerAddPod(t *testing.T) {
 	now := metav1.Now()

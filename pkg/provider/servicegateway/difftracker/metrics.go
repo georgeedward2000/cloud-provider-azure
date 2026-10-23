@@ -56,20 +56,18 @@ var (
 		&metrics.CounterOpts{
 			Subsystem:      diffTrackerSubsystem,
 			Name:           "service_operations_total",
-			Help:           "Total count of service creation/deletion operation attempts by result, error code, and orphan status; a retried operation records one attempt per try",
+			Help:           "Total service create, update and delete attempts by result, error code and orphan status, including updates requiring no write",
 			StabilityLevel: metrics.ALPHA,
 		},
 		[]string{"operation", "service_type", "result", "error_code", "is_orphan"},
 	)
 
-	// serviceOperationDuration tracks how long a single LB/NAT create/delete ATTEMPT takes. The
-	// operation clock restarts on each dispatch, so a retried operation reports only its final
-	// attempt rather than the elapsed time a user waited.
+	// The operation clock restarts on each dispatch, including retries.
 	serviceOperationDuration = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      diffTrackerSubsystem,
 			Name:           "service_operation_duration_seconds",
-			Help:           "Duration of a single service creation/deletion attempt in seconds; a retried operation reports only its final attempt",
+			Help:           "Duration of a single service create, update or delete attempt in seconds",
 			Buckets:        []float64{0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0},
 			StabilityLevel: metrics.ALPHA,
 		},
@@ -251,15 +249,12 @@ var (
 		[]string{"reason"},
 	)
 
-	// outboundServiceUpdatesSkippedTotal counts outbound (egress) service updates that the updater
-	// drops because there is no NRP update operation for an egress identity. The service keeps its
-	// previously applied Azure configuration, so this is the only signal that a requested outbound
-	// spec change was not applied.
+	// These reconciliations also count as completed update attempts, not as Azure writes.
 	outboundServiceUpdatesSkippedTotal = metrics.NewCounter(
 		&metrics.CounterOpts{
 			Subsystem:      diffTrackerSubsystem,
 			Name:           "outbound_service_updates_skipped_total",
-			Help:           "Total count of outbound service updates dropped because they cannot be applied",
+			Help:           "Total outbound configuration reconciliations completed without a NAT Gateway write",
 			StabilityLevel: metrics.ALPHA,
 		},
 	)
@@ -419,7 +414,7 @@ func updatePendingServiceOperationsMetric(dt *DiffTracker) {
 	}
 }
 
-// recordServiceOperation records a service creation/deletion operation with error code and orphan status
+// recordServiceOperation records one reconciliation attempt, not an Azure request.
 func recordServiceOperation(operation string, isInbound bool, startTime time.Time, err error, errorCode string, isOrphan bool) {
 	serviceType := "outbound"
 	if isInbound {
@@ -589,8 +584,6 @@ func operationLabelForState(state ResourceState) string {
 	}
 }
 
-// recordOutboundServiceUpdateSkipped counts an outbound service update that was dropped because it
-// cannot be applied to an existing egress identity.
 func recordOutboundServiceUpdateSkipped() {
 	outboundServiceUpdatesSkippedTotal.Inc()
 }
