@@ -698,6 +698,104 @@ func TestLocationsUpdaterRetriesIncompleteLBPreparation(t *testing.T) {
 	assert.Empty(t, dt.dirtyNICPolicies)
 }
 
+func TestLocationsUpdaterRepairsFailedObservationBeforeLBDispatch(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	for _, failed := range []string{"NSG", "NIC", "both"} {
+		t.Run(failed, func(t *testing.T) {
+			ctx := context.Background()
+			owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+			dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"))
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			owner.Annotations = nil
+			owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			assert.NoError(t, dt.ReconcileInboundService(owner))
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			if failed != "NIC" {
+				for _, group := range cloud.groups {
+					*group.Properties.ProvisioningState = armnetwork.ProvisioningStateFailed
+				}
+				cloud.groupError = context.DeadlineExceeded
+			}
+			if failed != "NSG" {
+				*cloud.nic.Properties.ProvisioningState = armnetwork.ProvisioningStateFailed
+				cloud.nicError = context.DeadlineExceeded
+			}
+			op := dt.pendingServiceOps["owner-lb"]
+			worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			worker.process(ctx)
+			assert.False(t, op.NSGPrepared)
+			assert.Equal(t, 2, cloud.groupWrites)
+			assert.Equal(t, 1, cloud.nicWrites)
+			worker.process(ctx)
+			assert.False(t, op.NSGPrepared, "a failed repair is not permission")
+			cloud.groupError, cloud.nicError = nil, nil
+			worker.process(ctx)
+			assert.True(t, op.NSGPrepared)
+			assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *cloud.nic.Properties.ProvisioningState)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *group.Properties.ProvisioningState)
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+		})
+	}
+}
+
+func TestLocationsUpdaterIsolatesConflictsUntilWithdrawalACK(t *testing.T) {
+	ctx := context.Background()
+	const location, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+	peer := nsgKubeService("peer-lb", "")
+	peer.Annotations = nil
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer)
+	addNSGTestBackend(dt, "owner-lb", location, shared, "")
+	attempt := nsgTestLocationSync(dt, prepareNSGTest(t, dt))
+	assert.NotEmpty(t, attempt.Locations)
+	dt.DeleteService("owner-lb", true, false)
+	dt.UpdateEndpoints("peer-lb", nil, map[string]string{shared: location, independent: location})
+	calls := 0
+	mockNSGLocationUpdates(t, dt, func(_ context.Context, req armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+		calls++
+		if calls <= 2 {
+			if assert.Len(t, req.AddressLocations, 1) {
+				change := req.AddressLocations[0]
+				assert.Equal(t, armnetwork.AddressUpdateActionFullUpdate, *change.AddressUpdateAction)
+				if assert.Len(t, change.Addresses, 1) {
+					assert.Equal(t, independent, *change.Addresses[0].Address)
+				}
+			}
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+		}
+		if calls == 1 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	assert.Equal(t, StateDeletionPending, dt.pendingServiceOps["owner-lb"].State)
+	assert.True(t, dt.pendingLocationUpdates[location].Addresses[shared].Services.Has("owner-lb"))
+	assert.True(t, dt.pendingLocationUpdates[location].Addresses[independent].Services.Has("peer-lb"))
+	updater.process(ctx)
+	assert.Empty(t, dt.pendingLocationUpdates)
+	assert.Equal(t, StateDeletionInProgress, dt.pendingServiceOps["owner-lb"].State)
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[independent].Services.Has("peer-lb"))
+	assert.NotContains(t, dt.NRPResources.Locations[location].Addresses, shared)
+	assert.True(t, dt.dirtyNICPolicies.Has(location), "the released tuple needs a fresh preparation")
+	updater.process(ctx)
+	assert.Equal(t, 3, calls)
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Has("peer-lb"))
+	assert.Empty(t, dt.dirtyNICPolicies)
+	for _, group := range cloud.groups {
+		assert.Len(t, group.Properties.SecurityRules, 2)
+	}
+}
+
 func TestLocationsUpdaterRetainsEveryUnacknowledgedPublication(t *testing.T) {
 	ctx := context.Background()
 	first := nsgKubeService("first-lb", "20.0.0.0/8")

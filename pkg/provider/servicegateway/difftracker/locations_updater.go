@@ -257,7 +257,7 @@ func (lu *LocationsUpdater) process(ctx context.Context) {
 	}()
 	if atomic.LoadInt32(&lu.diffTracker.isInitializing) == 0 {
 		work = lu.diffTracker.takeNICPolicyWork()
-		preparation, nsgErr = lu.diffTracker.prepareNICPolicies(ctx, work)
+		preparation, nsgErr = lu.diffTracker.prepareNICPolicies(ctx, work, lu.failureCount > 0)
 		lastSyncErr = nsgErr
 	} else {
 		work = sets.New[string]()

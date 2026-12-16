@@ -39,12 +39,140 @@ type nsgService struct {
 	addresses []netip.Addr
 	sources   []netip.Prefix
 	ports     []PortMapping
+	// A corrective LB write can leave open ports live alongside old restricted rules.
+	openPorts []PortMapping
+	// A shared port can remain open on one IP while the new LB target is protected.
+	open map[nsgBackend]bool
+	// Installed rules alone cannot prove a rejected Service's live LB ports.
+	untracked bool
 }
 
 type nsgBackend struct {
-	address  netip.Addr
-	protocol armnetwork.SecurityRuleProtocol
-	port     int32
+	address netip.Addr
+	port    PortMapping
+}
+
+func (s *nsgService) keepOpen(key nsgBackend) {
+	if s.open == nil {
+		s.open = make(map[nsgBackend]bool)
+	}
+	s.open[key] = true
+}
+
+func (s nsgService) hasRule(ip netip.Addr) bool {
+	return s.sources != nil && slices.ContainsFunc(s.ports, func(port PortMapping) bool {
+		return !s.open[nsgBackend{ip, port}]
+	})
+}
+
+func (s nsgService) forEachBackend(visit func(nsgBackend, bool)) {
+	for _, address := range s.addresses {
+		ip := address.Unmap()
+		restricted := nsgPolicyRestricts(s.sources, ip)
+		for _, port := range s.ports {
+			key := nsgBackend{ip, port}
+			visit(key, restricted && !s.open[key])
+		}
+		for _, port := range s.openPorts {
+			visit(nsgBackend{ip, port}, false)
+		}
+	}
+}
+
+type nsgBinding struct {
+	uid     string
+	address netip.Addr
+}
+
+type nsgConflicts struct {
+	*InboundConfigValidationError
+	bindings map[nsgBinding]struct{}
+	messages map[string]string
+}
+
+func (c *nsgConflicts) Unwrap() error { return c.InboundConfigValidationError }
+
+func (c *nsgConflicts) add(uid, other string, ip netip.Addr, port PortMapping) {
+	if c.bindings == nil {
+		c.bindings = make(map[nsgBinding]struct{})
+		c.messages = make(map[string]string)
+	}
+	c.bindings[nsgBinding{uid, ip}] = struct{}{}
+	c.bindings[nsgBinding{other, ip}] = struct{}{}
+	if c.messages[uid] != "" && c.messages[other] != "" {
+		return
+	}
+	var message string
+	if port.Protocol == "" {
+		message = fmt.Sprintf("service %q shares backend %s with service %q whose backend ports are unavailable", other, ip, uid)
+	} else {
+		protocol, _ := securitygroup.ProtocolFromKubernetes(v1.Protocol(port.Protocol))
+		message = fmt.Sprintf("services %q and %q share backend %s:%d/%s with a source restriction", uid, other, ip, port.Port, protocol)
+	}
+	if c.InboundConfigValidationError == nil {
+		c.InboundConfigValidationError = &InboundConfigValidationError{Reason: consts.ServiceGatewaySourceRangeConflictReason, Message: message}
+	}
+	if c.messages[uid] == "" {
+		c.messages[uid] = message
+	}
+	if c.messages[other] == "" {
+		c.messages[other] = message
+	}
+}
+
+// One restricted claimant per tuple suffices to identify every conflicting
+// binding, including unrestricted peers encountered before that claimant.
+func visitNSGConflicts(services map[string]nsgService, uids []string, add func(string, string, netip.Addr, PortMapping)) {
+	if len(uids) < 2 {
+		return
+	}
+	restricted := make(map[nsgBackend]string)
+	unknown := make(map[netip.Addr][]string)
+	for _, uid := range uids {
+		service := services[uid]
+		if service.ports != nil && service.sources == nil {
+			continue
+		}
+		for _, address := range service.addresses {
+			ip := address.Unmap()
+			if service.ports == nil || service.untracked {
+				unknown[ip] = append(unknown[ip], uid)
+			}
+			if !nsgPolicyRestricts(service.sources, ip) {
+				continue
+			}
+			for _, port := range service.ports {
+				key := nsgBackend{ip, port}
+				if !service.open[key] {
+					restricted[key] = uid
+				}
+			}
+		}
+	}
+	if len(restricted) == 0 {
+		return
+	}
+	for _, uid := range uids {
+		service := services[uid]
+		if len(unknown) > 0 && service.ports != nil && !service.untracked {
+			for _, address := range service.addresses {
+				ip := address.Unmap()
+				peers := unknown[ip]
+				if len(peers) == 0 || !service.hasRule(ip) || !nsgPolicyRestricts(service.sources, ip) {
+					continue
+				}
+				for _, other := range peers {
+					add(other, uid, ip, PortMapping{})
+				}
+				unknown[ip] = peers[:1] // Further claimants need only one example.
+			}
+		}
+		service.forEachBackend(func(key nsgBackend, _ bool) {
+			if other := restricted[key]; other != "" && other != uid {
+				add(uid, other, key.address, key.port)
+			}
+		})
+	}
 }
 
 func parseNSGSourceRanges(value string) ([]netip.Prefix, error) {
@@ -108,7 +236,7 @@ func nsgPolicyAllowsUnrestricted(observed map[string]nsgService, requested nsgSe
 				continue
 			}
 			for _, port := range requested.ports {
-				if slices.Contains(current.ports, port) {
+				if slices.Contains(current.ports, port) && !current.open[nsgBackend{address, port}] {
 					return false
 				}
 			}
@@ -199,7 +327,7 @@ func nsgPolicyCovers(applied nsgService, sources []netip.Prefix, ports []PortMap
 		return false
 	}
 	for _, port := range ports {
-		if !slices.Contains(applied.ports, port) {
+		if !slices.Contains(applied.ports, port) || applied.open[nsgBackend{ip, port}] {
 			return false
 		}
 	}
@@ -246,6 +374,40 @@ func isReservedNSGRule(name string, priority int32) bool {
 		!strings.EqualFold(name, consts.ServiceGatewayNSGAllowOutboundRuleName)
 }
 
+type nsgRuleTargets struct {
+	destinations []string
+	ports        []int32
+}
+
+// Keep the usual single rule pair unless a port is shared on only some IPs.
+func (s nsgService) ruleTargets(destinations []string, ipv6 bool, protocol armnetwork.SecurityRuleProtocol, ports []int32) []nsgRuleTargets {
+	if len(s.open) == 0 {
+		return []nsgRuleTargets{{destinations, ports}}
+	}
+	var groups []nsgRuleTargets
+	name := strings.ToUpper(string(protocol))
+	for _, port := range ports {
+		mapping := PortMapping{Port: port, Protocol: name}
+		var targets []string
+		for _, ip := range s.addresses {
+			ip = ip.Unmap()
+			if ip.Is6() == ipv6 && !s.open[nsgBackend{ip, mapping}] {
+				targets = append(targets, ip.String())
+			}
+		}
+		if len(targets) == 0 {
+			continue
+		}
+		i := slices.IndexFunc(groups, func(group nsgRuleTargets) bool { return slices.Equal(group.destinations, targets) })
+		if i == -1 {
+			groups = append(groups, nsgRuleTargets{targets, []int32{port}})
+		} else {
+			groups[i].ports = append(groups[i].ports, port)
+		}
+	}
+	return groups
+}
+
 func buildNICSecurityRules(services map[string]nsgService, existing []*armnetwork.SecurityRule) ([]*armnetwork.SecurityRule, error) {
 	var rules []*armnetwork.SecurityRule
 	for _, rule := range existing {
@@ -284,18 +446,20 @@ func buildNICSecurityRules(services map[string]nsgService, existing []*armnetwor
 		})
 	}
 
-	unknown := make(map[netip.Addr]string)
-	for _, uid := range slices.Sorted(maps.Keys(services)) {
+	uids := slices.Sorted(maps.Keys(services))
+	backendPorts := make([]map[armnetwork.SecurityRuleProtocol][]int32, len(uids))
+	for i, uid := range uids {
 		service := services[uid]
-		if service.ports == nil {
-			for _, address := range service.addresses {
-				unknown[address.Unmap()] = uid
+		for _, address := range service.addresses {
+			if !address.IsValid() || address.Zone() != "" {
+				return nil, fmt.Errorf("service %q has an invalid backend address", uid)
 			}
 		}
-	}
-	owners := make(map[nsgBackend]string)
-	for _, uid := range slices.Sorted(maps.Keys(services)) {
-		service := services[uid]
+		for _, prefix := range service.sources {
+			if !prefix.IsValid() || prefix != prefix.Masked() {
+				return nil, fmt.Errorf("service %q has an invalid source prefix", uid)
+			}
+		}
 		if service.ports == nil {
 			continue
 		}
@@ -303,32 +467,17 @@ func buildNICSecurityRules(services map[string]nsgService, existing []*armnetwor
 		if err != nil {
 			return nil, fmt.Errorf("service %q: %w", uid, err)
 		}
-		for _, address := range service.addresses {
-			if !address.IsValid() || address.Zone() != "" {
-				return nil, fmt.Errorf("service %q has an invalid backend address", uid)
-			}
-			if other, ok := unknown[address.Unmap()]; ok && nsgPolicyRestricts(service.sources, address.Unmap()) {
-				return nil, &InboundConfigValidationError{
-					Reason:  consts.ServiceGatewaySourceRangeConflictReason,
-					Message: fmt.Sprintf("service %q shares backend %s with service %q whose backend ports are unavailable", uid, address, other),
-				}
-			}
-			for protocol, protocolPorts := range ports {
-				for _, port := range protocolPorts {
-					key := nsgBackend{address.Unmap(), protocol, port}
-					if other, ok := owners[key]; ok && other != uid &&
-						(nsgPolicyRestricts(service.sources, key.address) || nsgPolicyRestricts(services[other].sources, key.address)) {
-						return nil, &InboundConfigValidationError{
-							Reason: consts.ServiceGatewaySourceRangeConflictReason,
-							Message: fmt.Sprintf("services %q and %q share backend %s:%d/%s with a source restriction",
-								other, uid, key.address, port, protocol),
-						}
-					}
-					owners[key] = uid
-				}
-			}
-		}
-		if service.sources == nil {
+		backendPorts[i] = ports
+	}
+	var conflicts nsgConflicts
+	visitNSGConflicts(services, uids, conflicts.add)
+	if len(conflicts.bindings) > 0 {
+		return nil, &conflicts
+	}
+	for i, uid := range uids {
+		service := services[uid]
+		ports := backendPorts[i]
+		if service.sources == nil || ports == nil {
 			continue
 		}
 		for _, ipv6 := range []bool{false, true} {
@@ -344,53 +493,55 @@ func buildNICSecurityRules(services map[string]nsgService, existing []*armnetwor
 			}
 			var sources []string
 			for _, prefix := range service.sources {
-				if !prefix.IsValid() || prefix != prefix.Masked() {
-					return nil, fmt.Errorf("service %q has an invalid source prefix", uid)
-				}
 				if prefix.Addr().Is6() == ipv6 {
 					sources = append(sources, prefix.String())
 				}
 			}
 			for _, protocol := range slices.Sorted(maps.Keys(ports)) {
-				for _, access := range []armnetwork.SecurityRuleAccess{armnetwork.SecurityRuleAccessAllow, armnetwork.SecurityRuleAccessDeny} {
-					if access == armnetwork.SecurityRuleAccessAllow && len(sources) == 0 {
-						continue
+				for index, group := range service.ruleTargets(destinations, ipv6, protocol, ports[protocol]) {
+					for _, access := range []armnetwork.SecurityRuleAccess{armnetwork.SecurityRuleAccessAllow, armnetwork.SecurityRuleAccessDeny} {
+						if access == armnetwork.SecurityRuleAccessAllow && len(sources) == 0 {
+							continue
+						}
+						family := v1.IPv4Protocol
+						if ipv6 {
+							family = v1.IPv6Protocol
+						}
+						name := fmt.Sprintf("%s%s-%s-%s-%s", consts.ServiceGatewayNSGRuleNamePrefix,
+							nsgIdentity(uid)[:32], strings.ToLower(string(family)), strings.ToLower(string(protocol)), strings.ToLower(string(access)))
+						if index > 0 {
+							name += fmt.Sprintf("-%d", index)
+						}
+						if allowPriority > denyPriority {
+							return nil, securitygroup.ErrSecurityRulePriorityExhausted
+						}
+						priority := allowPriority
+						if access == armnetwork.SecurityRuleAccessDeny {
+							priority = denyPriority
+							denyPriority--
+						} else {
+							allowPriority++
+						}
+						rule := &armnetwork.SecurityRule{
+							Name: ptr.To(name),
+							Properties: &armnetwork.SecurityRulePropertiesFormat{
+								Description:     ptr.To(consts.ServiceGatewayNSGServiceDescriptionPrefix + uid),
+								Direction:       ptr.To(armnetwork.SecurityRuleDirectionInbound),
+								Access:          ptr.To(access),
+								Protocol:        ptr.To(protocol),
+								Priority:        ptr.To(priority),
+								SourcePortRange: ptr.To("*"),
+							},
+						}
+						if access == armnetwork.SecurityRuleAccessDeny {
+							rule.Properties.SourceAddressPrefix = ptr.To("*")
+						} else {
+							rule.Properties.SourceAddressPrefixes = to.SliceOfPtrs(sources...)
+						}
+						securitygroup.SetDestinationPrefixes(rule, group.destinations)
+						securitygroup.SetDestinationPortRanges(rule, group.ports)
+						rules = append(rules, rule)
 					}
-					family := v1.IPv4Protocol
-					if ipv6 {
-						family = v1.IPv6Protocol
-					}
-					name := fmt.Sprintf("%s%s-%s-%s-%s", consts.ServiceGatewayNSGRuleNamePrefix,
-						nsgIdentity(uid)[:32], strings.ToLower(string(family)), strings.ToLower(string(protocol)), strings.ToLower(string(access)))
-					if allowPriority > denyPriority {
-						return nil, securitygroup.ErrSecurityRulePriorityExhausted
-					}
-					priority := allowPriority
-					if access == armnetwork.SecurityRuleAccessDeny {
-						priority = denyPriority
-						denyPriority--
-					} else {
-						allowPriority++
-					}
-					rule := &armnetwork.SecurityRule{
-						Name: ptr.To(name),
-						Properties: &armnetwork.SecurityRulePropertiesFormat{
-							Description:     ptr.To(consts.ServiceGatewayNSGServiceDescriptionPrefix + uid),
-							Direction:       ptr.To(armnetwork.SecurityRuleDirectionInbound),
-							Access:          ptr.To(access),
-							Protocol:        ptr.To(protocol),
-							Priority:        ptr.To(priority),
-							SourcePortRange: ptr.To("*"),
-						},
-					}
-					if access == armnetwork.SecurityRuleAccessDeny {
-						rule.Properties.SourceAddressPrefix = ptr.To("*")
-					} else {
-						rule.Properties.SourceAddressPrefixes = to.SliceOfPtrs(sources...)
-					}
-					securitygroup.SetDestinationPrefixes(rule, destinations)
-					securitygroup.SetDestinationPortRanges(rule, ports[protocol])
-					rules = append(rules, rule)
 				}
 			}
 		}
@@ -422,8 +573,22 @@ func buildNICSecurityRules(services map[string]nsgService, existing []*armnetwor
 	return rules, nil
 }
 
+func mergeNSGAddresses(current, incoming []netip.Addr) []netip.Addr {
+	if len(current) == 0 || slices.Equal(current, incoming) {
+		return incoming
+	}
+	addresses := slices.Concat(current, incoming)
+	slices.SortFunc(addresses, netip.Addr.Compare)
+	return slices.Compact(addresses)
+}
+
 func decodeNSGServices(rules []*armnetwork.SecurityRule) (map[string]nsgService, error) {
 	result := make(map[string]nsgService)
+	type servicePort struct {
+		uid  string
+		port PortMapping
+	}
+	coverage := make(map[servicePort][]netip.Addr)
 	for _, rule := range rules {
 		uid := strings.ToLower(nsgRuleServiceUID(rule))
 		if uid == "" {
@@ -458,13 +623,9 @@ func decodeNSGServices(rules []*armnetwork.SecurityRule) (map[string]nsgService,
 		if len(ports) == 0 {
 			return nil, fmt.Errorf("managed NSG rule %q has no backend ports", *rule.Name)
 		}
-		for _, port := range ports {
-			mapping := PortMapping{Port: port, Protocol: strings.ToUpper(string(*p.Protocol))}
-			if !slices.Contains(service.ports, mapping) {
-				service.ports = append(service.ports, mapping)
-			}
-		}
-		for _, destination := range securitygroup.ListDestinationPrefixes(rule) {
+		destinations := securitygroup.ListDestinationPrefixes(rule)
+		addresses := make([]netip.Addr, 0, len(destinations))
+		for _, destination := range destinations {
 			address, err := netip.ParseAddr(destination)
 			if err != nil {
 				prefix, parseErr := netip.ParsePrefix(destination)
@@ -473,18 +634,39 @@ func decodeNSGServices(rules []*armnetwork.SecurityRule) (map[string]nsgService,
 				}
 				address = prefix.Addr()
 			}
-			if !slices.Contains(service.addresses, address.Unmap()) {
-				service.addresses = append(service.addresses, address.Unmap())
+			addresses = append(addresses, address.Unmap())
+		}
+		slices.SortFunc(addresses, netip.Addr.Compare)
+		addresses = slices.Compact(addresses)
+		service.addresses = mergeNSGAddresses(service.addresses, addresses)
+		protocol := strings.ToUpper(string(*p.Protocol))
+		for _, port := range ports {
+			mapping := PortMapping{Port: port, Protocol: protocol}
+			key := servicePort{uid, mapping}
+			if _, seen := coverage[key]; !seen {
+				service.ports = append(service.ports, mapping)
 			}
+			coverage[key] = mergeNSGAddresses(coverage[key], addresses)
 		}
 		result[uid] = service
 	}
 	for uid, service := range result {
+		// A port seen on one destination may be absent on another during a move.
+		for _, port := range service.ports {
+			ips := coverage[servicePort{uid, port}]
+			if len(ips) == len(service.addresses) {
+				continue
+			}
+			for _, ip := range service.addresses {
+				if _, found := slices.BinarySearchFunc(ips, ip, netip.Addr.Compare); !found {
+					service.keepOpen(nsgBackend{ip, port})
+				}
+			}
+		}
 		service.sources = iputil.AggregatePrefixes(service.sources)
 		if service.sources == nil {
 			service.sources = []netip.Prefix{}
 		}
-		slices.SortFunc(service.addresses, netip.Addr.Compare)
 		result[uid] = service
 	}
 	return result, nil

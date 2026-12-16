@@ -34,7 +34,8 @@ events preserve known physical identity; LB-only observations cannot establish
 it. Same-NIC errors, ETag changes and casing-only identity changes do not retire
 ownership. Missing GUIDs cannot authorize new full preparation.
 Every prepared NIC is re-resolved after the batch's writes, checking incarnation,
-settled association and fresh Node identity before accepting its proof. Pruning
+settled association and fresh Node identity before accepting its proof. A
+cancellation before this validation returns no unvalidated plans. Pruning
 uses the same check. These are bounded per-NIC reads, not a cross-resource atomic
 fence or a check per backend.
 The owned NSG's `k8s-azure-nic-confirmed-guid` tag persists the confirmed generation.
@@ -57,15 +58,62 @@ metadata survives until retirement, including for rejected serving Services;
 superseded physical owners do not supply current published-address policy claims.
 Successful NIC cleanup retires its current location keys, not another NIC's
 retry key that happens to match a historical location.
+
+Source conflicts are detected per canonical backend IP, protocol and port.
+Sharing is rejected if either Service restricts that family, even with identical
+restrictions. A Service reference covers all ports at an IP, so one conflicting
+port withholds the whole new reference there, not the Service's other addresses.
+No ordering selects a winner. Only participating Services receive
+`SourceRangeConflict` warnings.
+
+On a conflict the pass retains acknowledged and uncertain references. A shared
+open port stays open on that IP while independent destinations and a free LB
+target can receive protection. When port destinations differ, the builder groups
+ports with the same destinations. Readback preserves those sets: a rule for
+X:9090 and one for Y:8080 must not imply protection for X:8080.
+Only historical ports common to the recovered destinations can become
+Service-wide obligations. Live and attempted LB ports are retained separately.
+Ports that may be live but fall outside installed rules reserve their tuples
+without inheriting a restriction. If startup cannot recover a rejected Service's
+configuration, preserve its installed rules without granting new membership.
+Unknown live ports block new restrictions on that IP, not unchanged protection
+or publication elsewhere. A held LB transition retains the current policy;
+dependent claims are checked against those retained tuples as well.
+The remaining NIC rule set must pass the strict builder, normal write/association
+acknowledgements and owner checks.
+Preparation and pruning recheck dirty locations under the LB dispatch lock
+before starting a policy write. A superseded plan cannot remove protection
+while its replacement waits for withdrawal acknowledgement.
+Intentional refusals do not dirty unrelated publication in that pass. Pruning
+intersects the prepared policy with the remaining membership addresses; it
+can remove acknowledged withdrawals but cannot admit withheld bindings. The
+existing location retry recomputes them from fresh state. An attached managed
+group missing from the read is not a new group. A failed resource can be
+repaired by a confirmed conditional write, not by observation alone. If
+unchanged rules block an LB repair, the existing LocationsUpdater retry can
+request that write after re-reading the failed resource. Retry status by
+itself never supplies proof. If a target becomes unrestricted during a port
+move, preparation and pruning keep the retiring port protected through LB
+acknowledgement, even if the conflict clears first. Removing the restriction
+on a still-serving target does not release its claim on the open tuple.
+An LB-only target still competes for newly requested IPs during conflict
+detection. It cannot win publication or give another new claimant precedence.
+Returning to the last acknowledged LB target does not retire a different
+in-flight or unconfirmed port.
+
 An LB update cannot introduce a restricted shared tuple merely because that
 Service lacks the annotation. If live-port reads or rule planning fail before a
 write, a validated current-policy observation can certify requested LB targets
 that are already protected as requested or are effectively unrestricted.
 Only acknowledged/possibly published bindings participate in that check;
 unpublished desired backends cannot block repair of an already-protected target.
-The existing prepared-NIC record marks this evidence `lbOnly`; it cannot publish
-new memberships, prune rules or retire work. The original error still retries,
+An observation-only plan is marked `lbOnly`. A conflict plan can also carry
+target-only evidence separately for a repairing Service alongside full proof
+for independent bindings. Target-only evidence cannot publish new memberships,
+prune rules or retire work. The original error still retries,
 and the existing all-NIC gate is the only publisher of `NSGPrepared`.
+The Service worker arms retry timers before checking NIC permission. Renewing
+permission does not wake a parked, backed-off or already running operation.
 Both full and LB-only coverage must match any retained publication owner; a new
 NIC's confirmation cannot release an old owner's unacknowledged withdrawal.
 The original location calculator and public diagnostic getters remain unchanged.

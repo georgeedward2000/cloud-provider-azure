@@ -383,7 +383,7 @@ func TestNSGAzureNICConfirmationRequiresETag(t *testing.T) {
 			factory.EXPECT().GetSecurityGroupClient().Return(client).AnyTimes()
 			dt.networkClientFactory = factory
 			dt.dirtyNICPolicies.Insert("10.0.0.1")
-			result, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+			result, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 			assert.Equal(t, 1, reads)
 			assert.Equal(t, tt.wantWrites, writes, "missing or non-version ETags must not permit a metadata PUT")
 			if tt.name == "confirmed" {

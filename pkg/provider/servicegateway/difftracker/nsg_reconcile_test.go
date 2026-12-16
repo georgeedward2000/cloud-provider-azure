@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -347,7 +348,7 @@ func addNSGTestBackend(dt *DiffTracker, uid, location, address, egress string) {
 
 func prepareNSGTest(t *testing.T, tracker *DiffTracker) map[string]*nsgPreparedNIC {
 	t.Helper()
-	prepared, err := tracker.prepareNICPolicies(context.Background(), tracker.takeNICPolicyWork())
+	prepared, err := tracker.prepareNICPolicies(context.Background(), tracker.takeNICPolicyWork(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,6 +447,1582 @@ func TestNICPolicyWarningUsesKubernetesUID(t *testing.T) {
 	}
 }
 
+func TestNICPoliciesIsolateConflictingBindings(t *testing.T) {
+	const location, shared, independent = "10.0.0.1", "10.224.2.59", "10.224.2.106"
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restricted-control=%t", restricted), func(t *testing.T) {
+			ctx := context.Background()
+			owner := nsgKubeService("owner-lb", "")
+			owner.Annotations = nil
+			peer := nsgKubeService("peer-lb", "192.0.2.0/24")
+			control := nsgKubeService("control-lb", "203.0.113.0/24")
+			if !restricted {
+				control.Annotations = nil
+			}
+			dt, cloud, node := newNSGTestTracker(t, owner, peer, control)
+			setTestNodeLister(t, dt, node)
+			addNSGTestBackend(dt, "owner-lb", location, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			var requests []armnetwork.ServiceGatewayUpdateAddressLocationsRequest
+			mockNSGLocationUpdates(t, dt, func(_ context.Context, req armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+				requests = append(requests, req)
+				if len(requests) == 1 && restricted {
+					assert.Equal(t, 1, cloud.nicWrites)
+					assert.Len(t, cloud.groups, 1)
+					for _, group := range cloud.groups {
+						assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+							"192.0.2.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+						assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+							"203.0.113.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+						assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+							"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+					}
+				}
+				return nil
+			})
+			updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			dt.UpdateEndpoints("peer-lb", nil, map[string]string{shared: location})
+			updater.process(ctx)
+			assert.Empty(t, requests)
+
+			recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(10)}
+			dt.SetEventRecorder(recorder)
+			dt.UpdateEndpoints("control-lb", nil, map[string]string{independent: location})
+			updater.process(ctx)
+			if assert.Len(t, requests, 1) && assert.Len(t, requests[0].AddressLocations, 1) {
+				change := requests[0].AddressLocations[0]
+				assert.Equal(t, location, *change.AddressLocation)
+				if assert.Len(t, change.Addresses, 1) {
+					assert.Equal(t, independent, *change.Addresses[0].Address)
+					assert.Equal(t, []*string{ptr.To("control-lb")}, change.Addresses[0].Services)
+				}
+			}
+			assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+			assert.True(t, dt.NRPResources.Locations[location].Addresses[independent].Services.Has("control-lb"))
+			assert.Empty(t, dt.pendingLocationUpdates)
+			if !restricted {
+				assert.Zero(t, cloud.groupWrites)
+				assert.Zero(t, cloud.nicWrites)
+			}
+			var subjects []types.UID
+			for _, obj := range recorder.objects {
+				subjects = append(subjects, obj.(*v1.Service).UID)
+				assert.Contains(t, <-recorder.Events, consts.ServiceGatewaySourceRangeConflictReason)
+			}
+			assert.ElementsMatch(t, []types.UID{owner.UID, peer.UID}, subjects)
+
+			dt.UpdateEndpoints("control-lb", map[string]string{independent: location}, nil)
+			updater.process(ctx)
+			assert.NotContains(t, dt.NRPResources.Locations[location].Addresses, independent)
+			assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+			for _, group := range cloud.groups {
+				assert.Len(t, group.Properties.SecurityRules, 2, "only allow-other rules should remain")
+			}
+			peer.Annotations = nil
+			assert.NoError(t, dt.ReconcileInboundService(peer))
+			updater.process(ctx)
+			assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+			assert.Empty(t, dt.dirtyNICPolicies)
+			assert.Zero(t, updater.failureCount)
+		})
+	}
+}
+
+func TestNICPoliciesIsolateConflictDuringLBRepair(t *testing.T) {
+	ctx := context.Background()
+	const location, shared, independent, other, live = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4"
+	owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+	peer := nsgKubeService("peer-lb", "198.51.100.0/24")
+	control := nsgKubeService("control-lb", "203.0.113.0/24")
+	open := nsgKubeService("open-lb", "")
+	open.Annotations = nil
+	moving := nsgKubeService("moving-lb", "")
+	moving.Annotations = nil
+	moving.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer, control, open, moving)
+	addNSGTestBackend(dt, "owner-lb", location, shared, "")
+	addNSGTestBackend(dt, "owner-lb", location, other, "")
+	addNSGTestBackend(dt, "owner-lb", location, live, "")
+	addNSGTestBackend(dt, "moving-lb", location, live, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	owner.Annotations = nil
+	owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	moving.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	assert.NoError(t, dt.ReconcileInboundService(moving))
+	addNSGTestBackend(dt, "peer-lb", location, shared, "")
+	addNSGTestBackend(dt, "open-lb", location, other, "")
+	addNSGTestBackend(dt, "control-lb", location, independent, "")
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+		return nil
+	})
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	op := dt.pendingServiceOps["owner-lb"]
+	assert.True(t, op.NSGPrepared, "the corrective LB port is unrestricted")
+	assert.False(t, dt.pendingServiceOps["moving-lb"].NSGPrepared, "the installed restriction blocks a pending port move")
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[independent].Services.Has("control-lb"))
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[other].Services.Equals(utilsets.NewString("owner-lb")),
+		"the installed restriction also blocks the new open peer on the second IP")
+	attempt := op.Config
+	op.InFlightConfig = &attempt
+	dt.OnServiceCreationComplete("owner-lb", false, context.DeadlineExceeded)
+	updater.process(ctx)
+	assert.True(t, op.NSGPrepared, "the lost response must not prevent a corrective retry")
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 9090, armnetwork.SecurityRuleProtocolTCP))
+	}
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("owner-lb", true, nil)
+	updater.process(ctx)
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[other].Services.Equals(utilsets.NewString("owner-lb", "open-lb")))
+	assert.True(t, dt.pendingServiceOps["moving-lb"].NSGPrepared)
+	assert.Empty(t, dt.dirtyNICPolicies)
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"198.51.100.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"192.0.2.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesRetiringPortDoesNotHideNewClaims(t *testing.T) {
+	const loc, serving, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	for _, mode := range []string{"pending", "acknowledged", "response lost", "existing peer"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			moving, peer := nsgKubeService("moving-lb", "192.0.2.0/24"), nsgKubeService("peer-lb", "198.51.100.0/24")
+			peer.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			dt, cloud, _ := newNSGTestTracker(t, moving, peer, nsgKubeService("control-lb", "203.0.113.0/24"))
+			addNSGTestBackend(dt, "moving-lb", loc, serving, "")
+			if mode == "existing peer" {
+				addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			}
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+			worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			moving.Annotations = nil
+			moving.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			assert.NoError(t, dt.ReconcileInboundService(moving))
+			op := dt.pendingServiceOps["moving-lb"]
+			complete := func(err error) {
+				assert.True(t, op.NSGPrepared)
+				attempt := op.Config
+				op.InFlightConfig = &attempt
+				dt.OnServiceCreationComplete("moving-lb", err == nil, err)
+			}
+			switch mode {
+			case "acknowledged":
+				worker.process(ctx)
+				complete(nil)
+			case "response lost":
+				worker.process(ctx)
+				complete(context.DeadlineExceeded)
+			}
+			addNSGTestBackend(dt, "moving-lb", loc, shared, "")
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			worker.process(ctx)
+			check := func() {
+				claims := dt.NRPResources.Locations[loc].Addresses[shared].Services
+				assert.False(t, claims.Has("moving-lb"))
+				assert.Equal(t, mode == "existing peer", claims.Has("peer-lb"))
+				assert.True(t, dt.NRPResources.Locations[loc].Addresses[independent].Services.Has("control-lb"))
+				for _, group := range cloud.groups {
+					assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+						"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+				}
+			}
+			check()
+			if mode != "acknowledged" {
+				complete(nil)
+				worker.process(ctx)
+				check()
+			}
+			dt.UpdateEndpoints("peer-lb", map[string]string{shared: loc}, nil)
+			worker.process(ctx)
+			worker.process(ctx)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("moving-lb")))
+		})
+	}
+}
+
+func TestNICPoliciesServingOwnerCanResolveConflict(t *testing.T) {
+	ctx := context.Background()
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+	peer := nsgKubeService("peer-lb", "198.51.100.0/24")
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer)
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+		return nil
+	})
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	op := dt.pendingServiceOps["owner-lb"]
+	if !assert.True(t, op.NSGPrepared, "an unpublished peer must not prevent moving a protected incumbent off the tuple") {
+		return
+	}
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+	for _, group := range cloud.groups {
+		for _, port := range []int32{8080, 9090} {
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+				"198.51.100.1", shared, port, armnetwork.SecurityRuleProtocolTCP))
+		}
+	}
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("owner-lb", true, nil)
+	updater.process(ctx)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+	assert.Empty(t, dt.dirtyNICPolicies)
+}
+
+func TestNICPoliciesRetryFailedServingPortPreparation(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	for _, tc := range []struct {
+		failed     string
+		openTarget int32
+	}{
+		{"NSG", 0}, {"NIC", 0}, {"NSG", 10080}, {"NIC", 10080}, {"NSG", 9090}, {"NIC", 9090},
+	} {
+		t.Run(fmt.Sprintf("%s/open-target=%d", tc.failed, tc.openTarget), func(t *testing.T) {
+			ctx := context.Background()
+			owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+			dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"))
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			assert.NoError(t, dt.ReconcileInboundService(owner))
+			op := dt.pendingServiceOps["owner-lb"]
+			cloud.groupError, cloud.applyOnError = context.DeadlineExceeded, true
+			worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			worker.process(ctx)
+			assert.False(t, op.NSGPrepared)
+			cloud.applyOnError = false
+			if tc.openTarget != 0 {
+				owner.Annotations = nil
+				owner.Spec.Ports[0].TargetPort = intstr.FromInt32(tc.openTarget)
+				assert.NoError(t, dt.ReconcileInboundService(owner))
+			}
+			if tc.failed == "NSG" {
+				for _, group := range cloud.groups {
+					group.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+				}
+			} else {
+				cloud.groupError, cloud.nicError = nil, context.DeadlineExceeded
+				cloud.nic.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+			}
+			worker.process(ctx)
+			assert.False(t, op.NSGPrepared, "matching rules on a failed resource cannot authorize dispatch")
+			cloud.groupError, cloud.nicError = nil, nil
+			worker.process(ctx)
+			assert.True(t, op.NSGPrepared, "repair must not depend on an unrelated publication")
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+			assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *cloud.nic.Properties.ProvisioningState)
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *group.Properties.ProvisioningState)
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+				if tc.openTarget != 0 {
+					assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+						"203.0.113.1", shared, tc.openTarget, armnetwork.SecurityRuleProtocolTCP))
+				}
+			}
+		})
+	}
+}
+
+func TestNICPoliciesClearStagedTargetKeepsServingRestriction(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	ctx := context.Background()
+	owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+	dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"))
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+	worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	worker.process(ctx)
+	op := dt.pendingServiceOps["owner-lb"]
+	assert.True(t, op.NSGPrepared)
+	attempt := op.Config
+	op.InFlightConfig = &attempt
+	dt.OnServiceCreationComplete("owner-lb", false, context.DeadlineExceeded)
+	owner.Annotations = nil
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	cloud.groupError = context.DeadlineExceeded
+	worker.process(ctx)
+	assert.False(t, op.NSGPrepared, "a failed rewrite cannot grant an unrestricted target")
+	cloud.groupError = nil
+	worker.process(ctx)
+	assert.True(t, op.NSGPrepared)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 9090, armnetwork.SecurityRuleProtocolTCP))
+	}
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("owner-lb", true, nil)
+	worker.process(ctx)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+	assert.Empty(t, dt.dirtyNICPolicies)
+}
+
+func TestNICPoliciesMoveOffSharedOpenPort(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	for _, mode := range []string{"move", "prior restriction", "response lost", "same port different protocol", "still shared"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			owner, peer := nsgKubeService("owner-lb", ""), nsgKubeService("peer-lb", "")
+			owner.Annotations, peer.Annotations = nil, nil
+			dt, cloud, _ := newNSGTestTracker(t, owner, peer)
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			if mode != "move" {
+				addNSGTestBackend(dt, "peer-lb", loc, independent, "")
+			}
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, nil))
+			worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			peer.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: "192.0.2.0/24"}
+			if mode == "prior restriction" {
+				assert.NoError(t, dt.ReconcileInboundService(peer))
+				worker.process(ctx)
+			}
+			target, protocol := int32(9090), armnetwork.SecurityRuleProtocolTCP
+			if mode == "same port different protocol" {
+				target, protocol = 8080, armnetwork.SecurityRuleProtocolUDP
+				peer.Spec.Ports[0].Protocol = v1.ProtocolUDP
+			}
+			peer.Spec.Ports[0].TargetPort = intstr.FromInt32(target)
+			if mode == "still shared" {
+				peer.Spec.Ports = append(peer.Spec.Ports, v1.ServicePort{Port: 81, TargetPort: intstr.FromInt32(8080), Protocol: v1.ProtocolTCP})
+			}
+			assert.NoError(t, dt.ReconcileInboundService(peer))
+			worker.process(ctx)
+			op := dt.pendingServiceOps["peer-lb"]
+			if mode == "still shared" {
+				assert.False(t, op.NSGPrepared, "an LB write covers all target ports")
+				return
+			}
+			if !assert.True(t, op.NSGPrepared) || !assert.Len(t, cloud.groups, 1) {
+				return
+			}
+			if mode == "response lost" {
+				attempt := op.Config
+				op.InFlightConfig = &attempt
+				dt.OnServiceCreationComplete("peer-lb", false, context.DeadlineExceeded)
+			}
+			writes := cloud.groupWrites
+			worker.process(ctx)
+			assert.True(t, op.NSGPrepared)
+			assert.Equal(t, writes, cloud.groupWrites)
+			for _, group := range cloud.groups {
+				rules := group.Properties.SecurityRules
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, rules, "203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", shared, target, protocol))
+				if mode != "move" {
+					assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+					assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", independent, target, protocol))
+				}
+			}
+			applied := op.Config
+			op.InFlightConfig = &applied
+			dt.OnServiceCreationComplete("peer-lb", true, nil)
+			worker.process(ctx)
+			assert.Empty(t, dt.dirtyNICPolicies)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, target, protocol))
+			}
+		})
+	}
+}
+
+func TestNICPoliciesOrderServingPortMoves(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	owner, peer := nsgKubeService("owner-lb", "192.0.2.0/24"), nsgKubeService("peer-lb", "")
+	peer.Annotations = nil
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer)
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	owner.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	owner.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "192.0.2.0/25"
+	assert.NoError(t, dt.ReconcileInboundService(peer))
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	ctx := context.Background()
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	op := dt.pendingServiceOps["owner-lb"]
+	assert.False(t, dt.pendingServiceOps["peer-lb"].NSGPrepared)
+	if !assert.True(t, op.NSGPrepared) {
+		return
+	}
+	for _, group := range cloud.groups {
+		for _, port := range []int32{8080, 10080} {
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+				"203.0.113.1", shared, port, armnetwork.SecurityRuleProtocolTCP))
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+				"192.0.2.199", shared, port, armnetwork.SecurityRuleProtocolTCP))
+			assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+				"192.0.2.1", shared, port, armnetwork.SecurityRuleProtocolTCP))
+		}
+	}
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("owner-lb", true, nil)
+	updater.process(ctx)
+	assert.True(t, dt.pendingServiceOps["peer-lb"].NSGPrepared)
+	assert.Empty(t, dt.dirtyNICPolicies)
+}
+
+func TestNICPoliciesPortHandoffAfterLBSuccessBeforePrune(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	a, b := nsgKubeService("a-lb", "192.0.2.0/24"), nsgKubeService("b-lb", "198.51.100.0/24")
+	b.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, cloud, _ := newNSGTestTracker(t, a, b, nsgKubeService("control-lb", "203.0.113.0/24"))
+	addNSGTestBackend(dt, "a-lb", loc, shared, "")
+	addNSGTestBackend(dt, "b-lb", loc, shared, "")
+	addNSGTestBackend(dt, "control-lb", loc, "10.1.0.2", "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	a.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	assert.NoError(t, dt.ReconcileInboundService(a))
+	ctx := context.Background()
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	op := dt.pendingServiceOps["a-lb"]
+	assert.True(t, op.NSGPrepared)
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("a-lb", true, nil)
+	a.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	b.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	assert.NoError(t, dt.ReconcileInboundService(a))
+	assert.NoError(t, dt.ReconcileInboundService(b))
+	updater.process(ctx)
+	assert.False(t, op.NSGPrepared)
+	assert.True(t, dt.pendingServiceOps["b-lb"].NSGPrepared)
+	writes := cloud.groupWrites
+	updater.process(ctx)
+	assert.True(t, dt.pendingServiceOps["b-lb"].NSGPrepared)
+	assert.Equal(t, writes, cloud.groupWrites, "the prepared target must stay protected while waiting for dispatch")
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"198.51.100.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"198.51.100.1", shared, 10080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesKeepSharedPortReservedWhenRemovingAnother(t *testing.T) {
+	const loc, shared, other, added = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	ctx := context.Background()
+	owner, peer := nsgKubeService("owner-lb", ""), nsgKubeService("peer-lb", "")
+	owner.Annotations, peer.Annotations = nil, nil
+	owner.Spec.Ports = append(owner.Spec.Ports, v1.ServicePort{Port: 81, TargetPort: intstr.FromInt32(9090), Protocol: v1.ProtocolTCP})
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer)
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "owner-lb", loc, other, "")
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, nil))
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+	worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	owner.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: "192.0.2.0/24"}
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	worker.process(ctx)
+	assert.Len(t, cloud.groups, 1)
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", other, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+	owner.Annotations = nil
+	owner.Spec.Ports = owner.Spec.Ports[:1]
+	peer.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: "198.51.100.0/24"}
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	assert.NoError(t, dt.ReconcileInboundService(peer))
+	addNSGTestBackend(dt, "peer-lb", loc, added, "")
+	worker.process(ctx)
+	op := dt.pendingServiceOps["owner-lb"]
+	assert.True(t, op.NSGPrepared)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[added].Services.Has("peer-lb"))
+	for _, group := range cloud.groups {
+		for _, ip := range []string{shared, other} {
+			assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+				"203.0.113.1", ip, 8080, armnetwork.SecurityRuleProtocolTCP))
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+				"203.0.113.1", ip, 9090, armnetwork.SecurityRuleProtocolTCP))
+		}
+	}
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("owner-lb", true, nil)
+	worker.process(ctx)
+	for _, group := range cloud.groups {
+		for _, port := range []int32{8080, 9090} {
+			assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+				"203.0.113.1", shared, port, armnetwork.SecurityRuleProtocolTCP))
+		}
+	}
+}
+
+func TestNICPoliciesServingConflictAllowsIndependentScaleOut(t *testing.T) {
+	const loc, shared, added = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	first, second := nsgKubeService("first-lb", ""), nsgKubeService("second-lb", "")
+	first.Annotations, second.Annotations = nil, nil
+	dt, cloud, _ := newNSGTestTracker(t, first, second)
+	addNSGTestBackend(dt, "first-lb", loc, shared, "")
+	addNSGTestBackend(dt, "second-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, nil))
+	second.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: "198.51.100.0/24"}
+	assert.NoError(t, dt.ReconcileInboundService(second))
+	addNSGTestBackend(dt, "first-lb", loc, added, "")
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	request := nsgTestLocationSync(dt, prepared)
+	assert.NotContains(t, request.Locations[loc].Addresses, shared)
+	assert.True(t, request.Locations[loc].Addresses[added].ServiceRef.Has("first-lb"))
+	assert.Zero(t, cloud.groupWrites, "the refused restriction must not change either serving binding")
+}
+
+func TestNICPoliciesTightenOnlyIndependentAddresses(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unknown-peer=%t", unknown), func(t *testing.T) {
+			const loc, shared, added = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+			ctx := context.Background()
+			first, second := nsgKubeService("first-lb", ""), nsgKubeService("second-lb", "")
+			first.Annotations, second.Annotations = nil, nil
+			dt, cloud, _ := newNSGTestTracker(t, first, second)
+			addNSGTestBackend(dt, "first-lb", loc, shared, "")
+			addNSGTestBackend(dt, "second-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, nil))
+			if unknown {
+				delete(dt.pendingServiceOps, "first-lb")
+			}
+			second.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: "198.51.100.0/24"}
+			assert.NoError(t, dt.ReconcileInboundService(second))
+			addNSGTestBackend(dt, "second-lb", loc, added, "")
+			calls := 0
+			mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+				calls++
+				if calls == 1 {
+					assert.Len(t, cloud.groups, 1)
+					for _, group := range cloud.groups {
+						assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+							"203.0.113.1", added, 8080, armnetwork.SecurityRuleProtocolTCP))
+					}
+				}
+				return nil
+			})
+			updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			updater.process(ctx)
+			updater.process(ctx)
+			assert.Equal(t, 1, calls)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[added].Services.Has("second-lb"))
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("first-lb", "second-lb")))
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+			dt.UpdateEndpoints("first-lb", map[string]string{shared: loc}, nil)
+			updater.process(ctx)
+			updater.process(ctx)
+			assert.Empty(t, dt.dirtyNICPolicies)
+			for _, group := range cloud.groups {
+				for _, ip := range []string{shared, added} {
+					assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+						"203.0.113.1", ip, 8080, armnetwork.SecurityRuleProtocolTCP))
+				}
+			}
+		})
+	}
+}
+
+func TestNICPoliciesRetainProtectionWithUnknownPeer(t *testing.T) {
+	const loc, shared, contested, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	ctx := context.Background()
+	owner, peer := nsgKubeService("owner-lb", "192.0.2.0/24"), nsgKubeService("peer-lb", "")
+	peer.Annotations = nil
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	other := nsgKubeService("other-lb", "198.51.100.0/24")
+	other.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer, other, nsgKubeService("control-lb", "203.0.113.0/24"))
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "owner-lb", loc, contested, "")
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	addNSGTestBackend(dt, "other-lb", loc, contested, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	delete(dt.pendingServiceOps, "peer-lb")
+	owner.Annotations = nil
+	owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	addNSGTestBackend(dt, "control-lb", loc, independent, "")
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+		return nil
+	})
+	worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	worker.process(ctx)
+	assert.False(t, dt.pendingServiceOps["owner-lb"].NSGPrepared)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[independent].Services.Has("control-lb"))
+	dt.UpdateEndpoints("control-lb", map[string]string{independent: loc}, nil)
+	worker.process(ctx)
+	assert.NotContains(t, dt.NRPResources.Locations[loc].Addresses, independent)
+	for _, group := range cloud.groups {
+		rules := group.Properties.SecurityRules
+		for _, ip := range []string{shared, contested} {
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", ip, 8080, armnetwork.SecurityRuleProtocolTCP))
+		}
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, rules, "192.0.2.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesIsolateUnknownServingPorts(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	for _, restricted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("observed-rules=%t", restricted), func(t *testing.T) {
+			ctx := context.Background()
+			peer := nsgKubeService("peer-lb", "198.51.100.0/24")
+			if !restricted {
+				peer.Annotations = nil
+			}
+			peer.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			control := nsgKubeService("control-lb", "203.0.113.0/24")
+			control.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+			dt, cloud, _ := newNSGTestTracker(t, nsgKubeService("owner-lb", "192.0.2.0/24"), peer, control)
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			delete(dt.pendingServiceOps, "peer-lb")
+			addNSGTestBackend(dt, "owner-lb", loc, independent, "")
+			addNSGTestBackend(dt, "control-lb", loc, shared, "")
+			addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+				return nil
+			})
+			worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			worker.process(ctx)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[independent].Services.Has("control-lb"))
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[independent].Services.Has("owner-lb"))
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+			for _, group := range cloud.groups {
+				rules := group.Properties.SecurityRules
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+				assert.Equal(t, restricted, nsgTestAccess(t, rules, "203.0.113.1", shared, 9090, armnetwork.SecurityRuleProtocolTCP) == armnetwork.SecurityRuleAccessDeny)
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, rules, "192.0.2.1", shared, 10080, armnetwork.SecurityRuleProtocolTCP))
+			}
+			dt.UpdateEndpoints("peer-lb", map[string]string{shared: loc}, nil)
+			worker.process(ctx)
+			worker.process(ctx)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "control-lb")))
+			assert.Empty(t, dt.dirtyNICPolicies)
+		})
+	}
+}
+
+func TestNICPoliciesIsolateConflictingPortUpdate(t *testing.T) {
+	ctx := context.Background()
+	const location, shared, independent, old, added = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4"
+	owner := nsgKubeService("owner-lb", "192.0.2.0/24,2001:db8::/32")
+	peer := nsgKubeService("peer-lb", "")
+	peer.Annotations = nil
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	control := nsgKubeService("control-lb", "203.0.113.0/24")
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer, control)
+	addNSGTestBackend(dt, "owner-lb", location, shared, "")
+	addNSGTestBackend(dt, "owner-lb", location, old, "")
+	addNSGTestBackend(dt, "peer-lb", location, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	cloud.nic.Properties.NetworkSecurityGroup = nil
+	dt.UpdateEndpoints("owner-lb", map[string]string{old: location}, map[string]string{added: location})
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	assert.NoError(t, dt.ReconcileInboundService(peer))
+	addNSGTestBackend(dt, "control-lb", location, independent, "")
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+		return nil
+	})
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	assert.False(t, dt.pendingServiceOps["peer-lb"].NSGPrepared)
+	assert.NotNil(t, cloud.nic.Properties.NetworkSecurityGroup)
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[independent].Services.Has("control-lb"))
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[added].Services.Has("owner-lb"))
+	assert.NotContains(t, dt.NRPResources.Locations[location].Addresses, old)
+	assert.True(t, dt.NRPResources.Locations[location].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb", "peer-lb")))
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 9090, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", old, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", added, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesIsolateMultipleAddressesAndFamilies(t *testing.T) {
+	const loc, shared, retained, added = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	owner := nsgKubeService("owner-lb", "")
+	owner.Annotations = nil
+	peer := nsgKubeService("peer-lb", "192.0.2.0/24")
+	peer.Spec.Ports = append(peer.Spec.Ports, v1.ServicePort{Port: 81, TargetPort: intstr.FromInt32(9090), Protocol: v1.ProtocolUDP})
+	v6 := nsgKubeService("v6-lb", "2001:db8::/32")
+	v6.Spec.IPFamilies = []v1.IPFamily{v1.IPv6Protocol}
+	dt, cloud, _ := newNSGTestTracker(t, owner, peer, v6)
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "peer-lb", loc, retained, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	addNSGTestBackend(dt, "peer-lb", loc, added, "")
+	addNSGTestBackend(dt, "v6-lb", "fd00::1", "fd00:1::1", "")
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	request := nsgTestLocationSync(dt, prepared)
+	assert.NotContains(t, request.Locations[loc].Addresses, shared)
+	assert.True(t, request.Locations[loc].Addresses[added].ServiceRef.Has("peer-lb"))
+	assert.True(t, request.Locations["fd00::1"].Addresses["fd00:1::1"].ServiceRef.Has("v6-lb"))
+	for _, group := range cloud.groups {
+		rules := group.Properties.SecurityRules
+		for _, ip := range []string{retained, added} {
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", ip, 8080, armnetwork.SecurityRuleProtocolTCP))
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "203.0.113.1", ip, 9090, armnetwork.SecurityRuleProtocolUDP))
+		}
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, rules, "203.0.113.1", shared, 9090, armnetwork.SecurityRuleProtocolUDP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rules, "2001:db9::1", "fd00:1::1", 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesUnrelatedPolicyClearDuringConflict(t *testing.T) {
+	const loc, shared, other = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	control, open := nsgKubeService("control-lb", "192.0.2.0/24"), nsgKubeService("open-lb", "")
+	open.Annotations = nil
+	dt, _, _ := newNSGTestTracker(t, control, open, nsgKubeService("first-lb", "192.0.2.0/24"), nsgKubeService("second-lb", "198.51.100.0/24"))
+	addNSGTestBackend(dt, "control-lb", loc, other, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	control.Annotations = nil
+	assert.NoError(t, dt.ReconcileInboundService(control))
+	addNSGTestBackend(dt, "open-lb", loc, other, "")
+	addNSGTestBackend(dt, "first-lb", loc, shared, "")
+	addNSGTestBackend(dt, "second-lb", loc, shared, "")
+	recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(8)}
+	dt.SetEventRecorder(recorder)
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	request := nsgTestLocationSync(dt, prepared)
+	assert.True(t, request.Locations[loc].Addresses[other].ServiceRef.Equals(utilsets.NewString("control-lb", "open-lb")))
+	assert.Len(t, recorder.objects, 2)
+}
+
+func TestNICPoliciesUnrelatedPortMoveDuringConflict(t *testing.T) {
+	const loc, shared, serving, added = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	for _, mode := range []string{"move", "lost response", "rollback", "in-flight rollback", "peer withdrawn"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			owner := nsgKubeService("owner-lb", "")
+			owner.Annotations = nil
+			control := nsgKubeService("control-lb", "192.0.2.0/24")
+			dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"), control)
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			addNSGTestBackend(dt, "control-lb", loc, serving, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(16)}
+			dt.SetEventRecorder(recorder)
+			mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+			worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			op := dt.pendingServiceOps["control-lb"]
+			control.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			if mode != "move" {
+				assert.NoError(t, dt.ReconcileInboundService(control))
+				worker.process(ctx)
+				assert.True(t, op.NSGPrepared)
+				attempt := op.Config
+				op.InFlightConfig = &attempt
+				if mode != "in-flight rollback" {
+					dt.OnServiceCreationComplete("control-lb", false, context.DeadlineExceeded)
+				}
+			}
+			retiring, target := int32(8080), int32(9090)
+			rollback := mode == "rollback" || mode == "in-flight rollback"
+			if rollback {
+				retiring, target = target, retiring
+				control.Spec.Ports[0].TargetPort = intstr.FromInt32(target)
+			}
+			control.Annotations = nil
+			assert.NoError(t, dt.ReconcileInboundService(control))
+			addNSGTestBackend(dt, "control-lb", loc, added, "")
+			worker.process(ctx)
+			if mode == "in-flight rollback" {
+				dt.OnServiceCreationComplete("control-lb", false, context.DeadlineExceeded)
+			}
+			if mode == "peer withdrawn" {
+				dt.UpdateEndpoints("peer-lb", map[string]string{shared: loc}, nil)
+			}
+			worker.process(ctx)
+			if !rollback {
+				assert.True(t, op.NSGPrepared)
+			}
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[serving].Services.Has("control-lb"))
+			assert.NotContains(t, dt.NRPResources.Locations[loc].Addresses, added, "target-only evidence cannot publish a new IP")
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", serving, retiring, armnetwork.SecurityRuleProtocolTCP))
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", serving, target, armnetwork.SecurityRuleProtocolTCP))
+			}
+			applied := op.Config
+			op.InFlightConfig = &applied
+			dt.OnServiceCreationComplete("control-lb", true, nil)
+			worker.process(ctx)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[added].Services.Has("control-lb"))
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", serving, retiring, armnetwork.SecurityRuleProtocolTCP))
+			}
+			for _, obj := range recorder.objects {
+				assert.NotEqual(t, control.UID, obj.(*v1.Service).UID)
+			}
+		})
+	}
+}
+
+func TestNICPoliciesRejectMissingAttachedGroupDuringWithdrawal(t *testing.T) {
+	const loc, old, added = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	dt, cloud, _ := newNSGTestTracker(t, nsgKubeService("owner-lb", "192.0.2.0/24"), nsgKubeService("control-lb", "198.51.100.0/24"))
+	addNSGTestBackend(dt, "owner-lb", loc, old, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	dt.DeleteService("owner-lb", true, false)
+	addNSGTestBackend(dt, "control-lb", loc, added, "")
+	groups := cloud.groups
+	cloud.groups = make(map[string]*armnetwork.SecurityGroup)
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	assert.Empty(t, prepared)
+	assert.Equal(t, 2, cloud.groupWrites, "a missing observation is not permission to replace an attached group")
+	request := nsgTestLocationSync(dt, prepared)
+	assert.NotContains(t, request.Locations[loc].Addresses, added)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[old].Services.Has("owner-lb"))
+	cloud.groups = groups
+	prepared = prepareNSGTest(t, dt)
+	assert.True(t, nsgTestLocationSync(dt, prepared).Locations[loc].Addresses[added].ServiceRef.Has("control-lb"))
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", old, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesFrontendFailureDoesNotHoldIndependentAddresses(t *testing.T) {
+	const loc, shared, serving, added = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	for _, sources := range []string{"198.51.100.0/24", "0.0.0.0/0"} {
+		t.Run(sources, func(t *testing.T) {
+			ctx := context.Background()
+			peer := nsgKubeService("peer-lb", sources)
+			dt, cloud, _ := newNSGTestTracker(t, nsgKubeService("owner-lb", "192.0.2.0/24"), peer)
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			addNSGTestBackend(dt, "peer-lb", loc, serving, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			peer.Spec.Ports[0].Port = 65535
+			assert.NoError(t, dt.ReconcileInboundService(peer))
+			worker := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
+			t.Cleanup(worker.Stop)
+			worker.processBatch()
+			worker.wg.Wait()
+			assert.True(t, dt.pendingServiceOps["peer-lb"].CreationFailedTerminal)
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			addNSGTestBackend(dt, "peer-lb", loc, added, "")
+			mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+			locations := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			locations.process(ctx)
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+			for _, ip := range []string{serving, added} {
+				assert.True(t, dt.NRPResources.Locations[loc].Addresses[ip].Services.Has("peer-lb"))
+				for _, group := range cloud.groups {
+					assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+						"198.51.100.1", ip, 8080, armnetwork.SecurityRuleProtocolTCP))
+					assert.Equal(t, sources == "0.0.0.0/0", nsgTestAccess(t, group.Properties.SecurityRules,
+						"203.0.113.1", ip, 8080, armnetwork.SecurityRuleProtocolTCP) == armnetwork.SecurityRuleAccessAllow)
+				}
+			}
+			assert.True(t, dt.pendingServiceOps["peer-lb"].CreationFailedTerminal)
+		})
+	}
+}
+
+func TestNICPoliciesPreserveServingPortDuringParkedRetry(t *testing.T) {
+	const loc, shared, serving, added = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3"
+	ctx := context.Background()
+	owner := nsgKubeService("owner-lb", "")
+	owner.Annotations = nil
+	control := nsgKubeService("control-lb", "192.0.2.0/24")
+	dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"), control)
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "control-lb", loc, serving, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	worker := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
+	t.Cleanup(worker.Stop)
+	control.Spec.Ports[0].Port = 65535
+	assert.NoError(t, dt.ReconcileInboundService(control))
+	worker.processBatch()
+	worker.wg.Wait()
+	op := dt.pendingServiceOps["control-lb"]
+	assert.True(t, op.CreationFailedTerminal)
+
+	control.Spec.Ports[0].Port = 80
+	control.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	control.Annotations = nil
+	assert.NoError(t, dt.ReconcileInboundService(control))
+	locations := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	locations.process(ctx)
+	assert.True(t, op.NSGPrepared)
+	worker.semaphore = make(chan struct{}) // Pause after dispatch and before Azure I/O.
+	worker.processBatch()
+	assert.Equal(t, StateCreationInProgress, op.State)
+	assert.NotNil(t, op.InFlightConfig)
+	addNSGTestBackend(dt, "control-lb", loc, added, "")
+	addNSGTestBackend(dt, "owner-lb", loc, "10.1.0.4", "")
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+	locations.process(ctx)
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses["10.1.0.4"].Services.Has("owner-lb"))
+	assert.NotContains(t, dt.NRPResources.Locations[loc].Addresses, added)
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", serving, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesConflictRespectsLBRetryGate(t *testing.T) {
+	for _, state := range []string{"parked", "retry", "cooldown", "in flight", "ready"} {
+		t.Run(state, func(t *testing.T) {
+			const loc, shared = "10.0.0.1", "10.1.0.1"
+			ctx := context.Background()
+			owner, peer := nsgKubeService("owner-lb", "192.0.2.0/24"), nsgKubeService("peer-lb", "")
+			peer.Annotations = nil
+			peer.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			dt, _, _ := newNSGTestTracker(t, owner, peer)
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			if state == "parked" {
+				owner.Spec.Ports[0].Port = 65535
+			}
+			owner.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+			assert.NoError(t, dt.ReconcileInboundService(owner))
+			locations := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			locations.process(ctx)
+			op := dt.pendingServiceOps["owner-lb"]
+			assert.True(t, op.NSGPrepared)
+			worker := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
+			t.Cleanup(worker.Stop)
+			switch state {
+			case "parked":
+				worker.processBatch()
+				worker.wg.Wait()
+				assert.True(t, op.CreationFailedTerminal)
+			case "retry", "cooldown":
+				op.NSGPrepared = false
+				op.NextRetryAt = time.Now().Add(time.Minute)
+				op.RetryCount = 1
+				if state == "cooldown" {
+					op.RetryCount = maxServiceRetries
+				}
+				worker.processBatch()
+				worker.mu.Lock()
+				assert.NotNil(t, worker.retryTimers["owner-lb"], "retry must be armed even without preparation")
+				worker.mu.Unlock()
+			case "in flight":
+				attempt := op.Config
+				op.InFlightConfig = &attempt
+			}
+			peer.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+			assert.NoError(t, dt.ReconcileInboundService(peer))
+			for range 2 {
+				for len(dt.serviceUpdaterTrigger) > 0 {
+					<-dt.serviceUpdaterTrigger
+				}
+				dt.triggerLocationsUpdater()
+				locations.process(ctx)
+				assert.False(t, dt.pendingServiceOps["peer-lb"].NSGPrepared)
+				assert.True(t, op.NSGPrepared)
+				assert.Equal(t, state == "ready", len(dt.serviceUpdaterTrigger) > 0)
+			}
+		})
+	}
+}
+
+func TestNICPoliciesRevokePriorPortMoveOnConflict(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	owner := nsgKubeService("owner-lb", "0.0.0.0/0")
+	peer := nsgKubeService("peer-lb", "")
+	peer.Annotations = nil
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, _, _ := newNSGTestTracker(t, owner, peer)
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	assert.NoError(t, dt.ReconcileInboundService(peer))
+	ctx := context.Background()
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	assert.True(t, dt.pendingServiceOps["peer-lb"].NSGPrepared)
+	owner.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "192.0.2.0/24"
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	var conflicts nsgConflicts
+	conflicts.add("peer-lb", "owner-lb", netip.MustParseAddr(shared), PortMapping{Port: 8080, Protocol: "TCP"})
+	retained, _ := dt.snapshotNICObligations([]string{loc}, nil, &conflicts)
+	assert.Equal(t, []PortMapping{{Port: 9090, Protocol: "TCP"}}, retained["peer-lb"].ports)
+	dt.mu.Lock()
+	assert.False(t, dt.readyForLBUpdateLocked("peer-lb"))
+	dt.mu.Unlock()
+	updater.process(ctx)
+	assert.False(t, dt.pendingServiceOps["peer-lb"].NSGPrepared)
+}
+
+func TestNICPoliciesConflictRequiresConfirmedProtection(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	for _, failure := range []string{"write", "lost response", "incomplete ACK", "NIC replaced", "failed group", "failed association"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := context.Background()
+			dt, cloud, _ := newNSGTestTracker(t, nsgKubeService("first-lb", "192.0.2.0/24"),
+				nsgKubeService("second-lb", "198.51.100.0/24"), nsgKubeService("control-lb", "203.0.113.0/24"))
+			addNSGTestBackend(dt, "first-lb", loc, shared, "")
+			addNSGTestBackend(dt, "second-lb", loc, shared, "")
+			addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			switch failure {
+			case "write", "lost response", "failed group":
+				cloud.groupError = context.DeadlineExceeded
+				cloud.applyOnError = failure != "write"
+			case "failed association":
+				cloud.nicError, cloud.applyOnError = context.DeadlineExceeded, true
+			case "incomplete ACK":
+				cloud.incompleteAck = true
+			case "NIC replaced":
+				cloud.beforeWrite = func(context.Context) {
+					cloud.nic.Properties.ResourceGUID = ptr.To("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+				}
+			}
+			prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
+			assert.Error(t, err)
+			assert.Empty(t, prepared)
+			assert.Empty(t, nsgTestLocationSync(dt, prepared).Locations)
+			assert.Empty(t, dt.pendingLocationUpdates)
+			cloud.groupError, cloud.nicError, cloud.incompleteAck, cloud.beforeWrite = nil, nil, false, nil
+			switch failure {
+			case "failed group":
+				for _, group := range cloud.groups {
+					group.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+				}
+			case "failed association":
+				cloud.nic.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+			}
+			prepared, err = dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
+			assert.Error(t, err)
+			request := nsgTestLocationSync(dt, prepared)
+			assert.NotContains(t, request.Locations[loc].Addresses, shared)
+			assert.True(t, request.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+			assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *cloud.nic.Properties.ProvisioningState)
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *group.Properties.ProvisioningState)
+			}
+		})
+	}
+}
+
+func TestNICPoliciesConflictPreservesRecoveredLBProtection(t *testing.T) {
+	for _, restricted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("previously-restricted=%t", restricted), func(t *testing.T) {
+			const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+			ctx := context.Background()
+			a := nsgKubeService("owner-lb", "192.0.2.0/24")
+			if !restricted {
+				a.Annotations = nil
+			}
+			dt, cloud, _ := newNSGTestTracker(t, a, nsgKubeService("peer-lb", "198.51.100.0/24"),
+				nsgKubeService("control-lb", "203.0.113.0/24"))
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			_, live, _, err := buildInboundServiceResources("owner-lb", dt.pendingServiceOps["owner-lb"].Config.InboundConfig, dt.config)
+			assert.NoError(t, err)
+			live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			delete(dt.pendingServiceOps, "owner-lb")
+			if restricted {
+				a.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			}
+			a.Annotations = nil
+			dt.prepareNICPolicyInitialization(map[string]*v1.Service{"owner-lb": a},
+				map[string]*armnetwork.LoadBalancer{"owner-lb": &live}, nil, nil)
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, nil))
+			assert.Nil(t, dt.pendingServiceOps["owner-lb"].LastAppliedConfig)
+			client := mock_loadbalancerclient.NewMockInterface(gomock.NewController(t))
+			dt.networkClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetLoadBalancerClient().Return(client).AnyTimes()
+			client.EXPECT().Get(gomock.Any(), "network-rg", "owner-lb", nil).Return(&live, nil).Times(1)
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			if !restricted {
+				addNSGTestBackend(dt, "owner-lb", loc, "10.1.0.3", "")
+			}
+			prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
+			assert.Error(t, err)
+			req := nsgTestLocationSync(dt, prepared)
+			assert.True(t, req.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+			assert.NotContains(t, req.Locations[loc].Addresses, shared)
+			if !restricted {
+				assert.True(t, req.Locations[loc].Addresses["10.1.0.3"].ServiceRef.Has("owner-lb"))
+				return
+			}
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+		})
+	}
+}
+
+func TestNICPoliciesDiscardSupersededWritesDuringConflict(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	for _, phase := range []string{"prepare", "prune"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := context.Background()
+			owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+			dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"),
+				nsgKubeService("control-lb", "203.0.113.0/24"))
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			if phase == "prune" {
+				addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			}
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			writes := cloud.groupWrites
+			if phase == "prepare" {
+				owner.Annotations = nil
+				owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+				assert.NoError(t, dt.ReconcileInboundService(owner))
+				addNSGTestBackend(dt, "control-lb", loc, independent, "")
+				work := dt.takeNICPolicyWork()
+				dt.DeleteService("owner-lb", true, false)
+				prepared, _ := dt.prepareNICPolicies(ctx, work, false)
+				assert.Empty(t, prepared)
+			} else {
+				dt.UpdateEndpoints("control-lb", map[string]string{independent: loc}, nil)
+				work := dt.takeNICPolicyWork()
+				prepared, err := dt.prepareNICPolicies(ctx, work, false)
+				assert.Error(t, err)
+				dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepared))
+				var once sync.Once
+				dt.kubeClient.(*fake.Clientset).PrependReactor("get", "nodes", func(clienttesting.Action) (bool, runtime.Object, error) {
+					once.Do(func() { dt.UpdateEndpoints("control-lb", nil, map[string]string{independent: loc}) })
+					return false, nil, nil
+				})
+				assert.NoError(t, dt.pruneNICPolicies(ctx, prepared, work))
+			}
+			assert.True(t, dt.dirtyNICPolicies.Has(loc))
+			assert.Equal(t, writes, cloud.groupWrites, "changed obligations require a fresh preparation")
+			assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Has("owner-lb"))
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+			prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), true)
+			assert.Error(t, err)
+			request := nsgTestLocationSync(dt, prepared)
+			assert.True(t, request.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+			assert.False(t, request.Locations[loc].Addresses[shared].ServiceRef.Has("peer-lb"))
+		})
+	}
+}
+
+func TestNICPoliciesConflictKeepsDeletingOwnerProtected(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	for _, recreate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recreate=%t", recreate), func(t *testing.T) {
+			owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+			dt, cloud, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"),
+				nsgKubeService("control-lb", "203.0.113.0/24"))
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			owner.Annotations = nil
+			owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			assert.NoError(t, dt.ReconcileInboundService(owner))
+			dt.DeleteService("owner-lb", true, false)
+			if recreate {
+				assert.NoError(t, dt.ReconcileInboundService(owner))
+				peer := nsgKubeService("peer-lb", "")
+				peer.Annotations = nil
+				assert.NoError(t, dt.ReconcileInboundService(peer))
+			}
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+			assert.Error(t, err)
+			req := nsgTestLocationSync(dt, prepared)
+			assert.True(t, req.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+			assert.Zero(t, req.Locations[loc].Addresses[shared].ServiceRef.Len())
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+		})
+	}
+}
+
+func TestNICPoliciesDeletingOwnerKeepsOnlyInstalledRestrictions(t *testing.T) {
+	const loc, shared = "10.0.0.1", "10.1.0.1"
+	for _, ack := range []bool{false, true} {
+		t.Run(fmt.Sprintf("repair-ACK=%t", ack), func(t *testing.T) {
+			owner := nsgKubeService("owner-lb", "192.0.2.0/24")
+			peer := nsgKubeService("peer-lb", "198.51.100.0/24")
+			open := nsgKubeService("open-lb", "")
+			open.Annotations = nil
+			open.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			dt, cloud, _ := newNSGTestTracker(t, owner, peer, open)
+			addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			owner.Annotations = nil
+			owner.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+			assert.NoError(t, dt.ReconcileInboundService(owner))
+			addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+			ctx := context.Background()
+			updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			updater.process(ctx)
+			op := dt.pendingServiceOps["owner-lb"]
+			assert.True(t, op.NSGPrepared)
+			attempt := op.Config
+			op.InFlightConfig = &attempt
+			var outcome error
+			if !ack {
+				outcome = context.DeadlineExceeded
+			}
+			dt.OnServiceCreationComplete("owner-lb", ack, outcome)
+			dt.DeleteService("owner-lb", true, false)
+			addNSGTestBackend(dt, "open-lb", loc, shared, "")
+			prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
+			assert.Error(t, err)
+			req := nsgTestLocationSync(dt, prepared)
+			assert.True(t, req.Locations[loc].Addresses[shared].ServiceRef.Equals(utilsets.NewString("open-lb")))
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+					"203.0.113.1", shared, 9090, armnetwork.SecurityRuleProtocolTCP))
+			}
+		})
+	}
+}
+
+func TestNICPoliciesRetryIndependentPruningDuringConflict(t *testing.T) {
+	for _, removed := range []string{"control-lb", "first-lb"} {
+		t.Run(removed, func(t *testing.T) {
+			ctx := context.Background()
+			const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+			dt, cloud, _ := newNSGTestTracker(t, nsgKubeService("first-lb", "192.0.2.0/24"),
+				nsgKubeService("second-lb", "198.51.100.0/24"), nsgKubeService("control-lb", "203.0.113.0/24"))
+			addNSGTestBackend(dt, removed, loc, independent, "")
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			addNSGTestBackend(dt, "first-lb", loc, shared, "")
+			addNSGTestBackend(dt, "second-lb", loc, shared, "")
+			dt.UpdateEndpoints(removed, map[string]string{independent: loc}, nil)
+			mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+				cloud.groupError = context.DeadlineExceeded
+				return nil
+			})
+			updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+			updater.process(ctx)
+			assert.Empty(t, dt.NRPResources.Locations)
+			assert.NotEmpty(t, dt.dirtyNICPolicies)
+			cloud.groupError = nil
+			updater.process(ctx)
+			for _, group := range cloud.groups {
+				assert.Len(t, group.Properties.SecurityRules, 2)
+			}
+		})
+	}
+}
+
+func TestNICPoliciesPruneOneAddressWhileBothMovesAreBlocked(t *testing.T) {
+	const loc, shared, old = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	a := nsgKubeService("a-lb", "192.0.2.0/24")
+	b := nsgKubeService("b-lb", "198.51.100.0/24")
+	b.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, cloud, _ := newNSGTestTracker(t, a, b)
+	addNSGTestBackend(dt, "a-lb", loc, shared, "")
+	addNSGTestBackend(dt, "a-lb", loc, old, "")
+	addNSGTestBackend(dt, "b-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	for _, service := range []*v1.Service{a, b} {
+		service.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+		assert.NoError(t, dt.ReconcileInboundService(service))
+	}
+	dt.UpdateEndpoints("a-lb", map[string]string{old: loc}, nil)
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error {
+		for _, group := range cloud.groups {
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+				"203.0.113.1", old, 8080, armnetwork.SecurityRuleProtocolTCP))
+		}
+		return nil
+	})
+	ctx := context.Background()
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	updater.process(ctx)
+	assert.NotContains(t, dt.NRPResources.Locations[loc].Addresses, old)
+	assert.False(t, dt.pendingServiceOps["a-lb"].NSGPrepared)
+	assert.False(t, dt.pendingServiceOps["b-lb"].NSGPrepared)
+	for _, group := range cloud.groups {
+		assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", old, 8080, armnetwork.SecurityRuleProtocolTCP))
+		assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+			"203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+	}
+}
+
+func TestNICPoliciesMultipleServingClaimsAreOrderIndependent(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	for _, names := range [][3]string{{"a-lb", "b-lb", "c-lb"}, {"c-lb", "a-lb", "b-lb"}} {
+		t.Run(names[0], func(t *testing.T) {
+			a, b, c := nsgKubeService(names[0], ""), nsgKubeService(names[1], ""), nsgKubeService(names[2], "203.0.113.0/24")
+			a.Annotations, b.Annotations = nil, nil
+			c.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+			dt, cloud, _ := newNSGTestTracker(t, a, b, c, nsgKubeService("control-lb", "198.51.100.0/24"))
+			for _, name := range names {
+				addNSGTestBackend(dt, name, loc, shared, "")
+			}
+			dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+			a.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: "192.0.2.0/24"}
+			a.Spec.Ports[0].TargetPort = intstr.FromInt32(11080)
+			c.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+			assert.NoError(t, dt.ReconcileInboundService(a))
+			assert.NoError(t, dt.ReconcileInboundService(c))
+			addNSGTestBackend(dt, "control-lb", loc, independent, "")
+			work := dt.takeNICPolicyWork()
+			prepared, err := dt.prepareNICPolicies(context.Background(), work, false)
+			assert.Error(t, err)
+			req := nsgTestLocationSync(dt, prepared)
+			assert.True(t, req.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+			assert.NotContains(t, req.Locations[loc].Addresses, shared)
+			for _, group := range cloud.groups {
+				assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, group.Properties.SecurityRules,
+					"198.51.100.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			}
+		})
+	}
+}
+
+func TestNICPoliciesChainedConflictingPortMoves(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	a, b, c := nsgKubeService("a-lb", "192.0.2.0/24"), nsgKubeService("b-lb", "198.51.100.0/24"), nsgKubeService("c-lb", "203.0.113.0/24")
+	d, control := nsgKubeService("d-lb", ""), nsgKubeService("control-lb", "")
+	d.Annotations, control.Annotations = nil, nil
+	b.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	c.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	d.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, cloud, _ := newNSGTestTracker(t, a, b, c, d, control)
+	for _, uid := range []string{"a-lb", "b-lb", "c-lb"} {
+		addNSGTestBackend(dt, uid, loc, shared, "")
+	}
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	a.Annotations, b.Annotations = nil, nil
+	a.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	b.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	assert.NoError(t, dt.ReconcileInboundService(a))
+	assert.NoError(t, dt.ReconcileInboundService(b))
+	addNSGTestBackend(dt, "d-lb", loc, shared, "")
+	addNSGTestBackend(dt, "control-lb", loc, independent, "")
+	work := dt.takeNICPolicyWork()
+	prepared, err := dt.prepareNICPolicies(context.Background(), work, false)
+	assert.Error(t, err)
+	req := nsgTestLocationSync(dt, prepared)
+	assert.NotContains(t, req.Locations[loc].Addresses, shared)
+	assert.True(t, req.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+	assert.Equal(t, 2, cloud.groupWrites, "all serving restrictions must remain unchanged")
+	dt.mu.Lock()
+	dt.finishNICPolicyWorkLocked(work, prepared)
+	dt.mu.Unlock()
+	assert.False(t, dt.pendingServiceOps["a-lb"].NSGPrepared)
+	assert.False(t, dt.pendingServiceOps["b-lb"].NSGPrepared)
+}
+
+func TestNICPoliciesWithheldScaleOutDoesNotBlockPortHandoff(t *testing.T) {
+	const loc, shared, moving, added, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4"
+	ctx := context.Background()
+	owner := nsgKubeService("owner-lb", "")
+	owner.Annotations = nil
+	first, second := nsgKubeService("first-lb", "192.0.2.0/24"), nsgKubeService("second-lb", "198.51.100.0/24")
+	second.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, _, _ := newNSGTestTracker(t, owner, nsgKubeService("peer-lb", "198.51.100.0/24"), first, second, nsgKubeService("control-lb", "203.0.113.0/24"))
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "first-lb", loc, moving, "")
+	addNSGTestBackend(dt, "second-lb", loc, moving, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	first.Annotations, second.Annotations = nil, nil
+	first.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	second.Spec.Ports[0].TargetPort = intstr.FromInt32(8080)
+	assert.NoError(t, dt.ReconcileInboundService(first))
+	assert.NoError(t, dt.ReconcileInboundService(second))
+	addNSGTestBackend(dt, "second-lb", loc, added, "")
+	addNSGTestBackend(dt, "control-lb", loc, independent, "")
+	recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(16)}
+	dt.SetEventRecorder(recorder)
+	work := dt.takeNICPolicyWork()
+	prepared, err := dt.prepareNICPolicies(ctx, work, false)
+	assert.Error(t, err)
+	var subjects []types.UID
+	for _, obj := range recorder.objects {
+		subjects = append(subjects, obj.(*v1.Service).UID)
+	}
+	assert.ElementsMatch(t, []types.UID{owner.UID, "peer", first.UID, second.UID}, subjects)
+	dt.mu.Lock()
+	assert.True(t, dt.canPublishInboundLocked(prepared, loc, independent, "control-lb"))
+	assert.False(t, dt.canPublishInboundLocked(prepared, loc, added, "second-lb"))
+	assert.False(t, dt.dirtyNICPolicies.Has(loc))
+	assert.True(t, dt.canPublishInboundLocked(prepared, loc, independent, "control-lb"))
+	dt.mu.Unlock()
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepared))
+	assert.NoError(t, dt.pruneNICPolicies(ctx, prepared, work))
+	dt.mu.Lock()
+	dt.finishNICPolicyWorkLocked(work, prepared)
+	dt.mu.Unlock()
+	assert.False(t, dt.pendingServiceOps["second-lb"].NSGPrepared)
+	assert.NotContains(t, dt.NRPResources.Locations[loc].Addresses, added)
+	mockNSGLocationUpdates(t, dt, func(context.Context, armnetwork.ServiceGatewayUpdateAddressLocationsRequest) error { return nil })
+	worker := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	for _, uid := range []string{"first-lb", "second-lb"} {
+		op := dt.pendingServiceOps[uid]
+		if !assert.True(t, op.NSGPrepared, uid) {
+			return
+		}
+		applied := op.Config
+		op.InFlightConfig = &applied
+		dt.OnServiceCreationComplete(uid, true, nil)
+		worker.process(ctx)
+	}
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[added].Services.Has("second-lb"))
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[shared].Services.Equals(utilsets.NewString("owner-lb")))
+}
+
+func TestNICPoliciesPruneKeepsBlockedPortChain(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	ctx := context.Background()
+	services := []*v1.Service{nsgKubeService("control-lb", "203.0.113.0/24")}
+	for i := range 4 {
+		service := nsgKubeService(fmt.Sprintf("s%d-lb", i), "192.0.2.0/24")
+		service.Spec.Ports[0].TargetPort = intstr.FromInt32(int32(8080 + i))
+		services = append(services, service)
+	}
+	dt, cloud, _ := newNSGTestTracker(t, services...)
+	for _, service := range services[1:] {
+		addNSGTestBackend(dt, ServiceName(service), loc, shared, "")
+	}
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	for _, service := range services[2:] {
+		service.Annotations = nil
+		service.Spec.Ports[0].TargetPort.IntVal--
+		assert.NoError(t, dt.ReconcileInboundService(service))
+	}
+	addNSGTestBackend(dt, "control-lb", loc, independent, "")
+	work := dt.takeNICPolicyWork()
+	prepared, err := dt.prepareNICPolicies(ctx, work, false)
+	assert.Error(t, err)
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepared))
+	assert.True(t, dt.NRPResources.Locations[loc].Addresses[independent].Services.Has("control-lb"))
+	assert.NoError(t, dt.pruneNICPolicies(ctx, prepared, work))
+	dt.mu.Lock()
+	dt.finishNICPolicyWorkLocked(work, prepared)
+	dt.mu.Unlock()
+	for i, service := range services[1:] {
+		assert.False(t, dt.pendingServiceOps[ServiceName(service)].NSGPrepared)
+		for _, group := range cloud.groups {
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, group.Properties.SecurityRules,
+				"203.0.113.1", shared, int32(8080+i), armnetwork.SecurityRuleProtocolTCP))
+		}
+	}
+}
+
+func TestNICPoliciesRestoredAllowAllCannotBlockIndependentIP(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	ctx := context.Background()
+	owner := nsgKubeService("owner-lb", "0.0.0.0/0")
+	owner.Spec.Ports = append(owner.Spec.Ports, v1.ServicePort{Port: 81, Protocol: v1.ProtocolTCP, TargetPort: intstr.FromInt32(9090)})
+	peer := nsgKubeService("peer-lb", "192.0.2.0/24")
+	peer.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	next := nsgKubeService("next-lb", "198.51.100.0/24")
+	next.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	dt, _, _ := newNSGTestTracker(t, owner, peer, next, nsgKubeService("control-lb", "203.0.113.0/24"))
+	addNSGTestBackend(dt, "owner-lb", loc, shared, "")
+	addNSGTestBackend(dt, "peer-lb", loc, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	owner.Spec.Ports = owner.Spec.Ports[:1]
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	updater := &LocationsUpdater{diffTracker: dt, ctx: ctx, logger: dt.logger}
+	updater.process(ctx)
+	op := dt.pendingServiceOps["owner-lb"]
+	assert.True(t, op.NSGPrepared)
+	applied := op.Config
+	op.InFlightConfig = &applied
+	dt.OnServiceCreationComplete("owner-lb", true, nil)
+	owner.Spec.Ports[0].TargetPort = intstr.FromInt32(10080)
+	assert.NoError(t, dt.ReconcileInboundService(owner))
+	addNSGTestBackend(dt, "next-lb", loc, shared, "")
+	addNSGTestBackend(dt, "control-lb", loc, independent, "")
+	prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	req := nsgTestLocationSync(dt, prepared)
+	assert.True(t, req.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
+}
+
+func TestNICPoliciesConflictCapacityFailureKeepsLBRepair(t *testing.T) {
+	const loc = "10.0.0.1"
+	repair := nsgKubeService("repair-lb", "")
+	repair.Annotations = nil
+	dt, cloud, _ := newNSGTestTracker(t, repair, nsgKubeService("a-lb", "192.0.2.0/24"),
+		nsgKubeService("b-lb", "198.51.100.0/24"), nsgKubeService("large-lb", "203.0.113.0/24"))
+	addNSGTestBackend(dt, "repair-lb", loc, "10.1.0.1", "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	repair.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
+	assert.NoError(t, dt.ReconcileInboundService(repair))
+	addNSGTestBackend(dt, "a-lb", loc, "10.1.0.2", "")
+	addNSGTestBackend(dt, "b-lb", loc, "10.1.0.2", "")
+	addNSGTestBackend(dt, "large-lb", loc, "10.1.0.3", "")
+	config := dt.pendingServiceOps["large-lb"].Config.InboundConfig
+	for i := range consts.ServiceGatewayNSGMaxSourcePrefixes {
+		ip := netip.AddrFrom4([4]byte{20, byte(i >> 8), byte(i), 1})
+		config.AllowedIPRanges = append(config.AllowedIPRanges, netip.PrefixFrom(ip, 32))
+	}
+	work := dt.takeNICPolicyWork()
+	prepared, err := dt.prepareNICPolicies(context.Background(), work, false)
+	assert.ErrorContains(t, err, "capacity exceeded")
+	assert.Empty(t, nsgTestLocationSync(dt, prepared).Locations)
+	assert.Zero(t, cloud.groupWrites)
+	dt.mu.Lock()
+	dt.finishNICPolicyWorkLocked(work, prepared)
+	dt.mu.Unlock()
+	assert.True(t, dt.pendingServiceOps["repair-lb"].NSGPrepared)
+	assert.NotEmpty(t, dt.dirtyNICPolicies)
+}
+
 func TestNICPoliciesSourceOnlyUpdatesAndRemoval(t *testing.T) {
 	service := nsgKubeService("svc-lb", "20.0.0.0/8")
 	dt, cloud, _ := newNSGTestTracker(t, service)
@@ -459,7 +2036,7 @@ func TestNICPoliciesSourceOnlyUpdatesAndRemoval(t *testing.T) {
 	assert.Equal(t, StateCreated, dt.pendingServiceOps["svc-lb"].State)
 	assert.Empty(t, dt.serviceUpdaterTrigger, "source-only updates must not schedule an LB update")
 	cloud.groupError = errors.New("temporary NSG error")
-	failed, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+	failed, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 	assert.Error(t, err)
 	assert.Empty(t, nsgTestLocations(dt, failed).Locations, "existing bindings are not withdrawn")
 	addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.2", "")
@@ -585,7 +2162,7 @@ func TestNICPoliciesRecoversAppliedButFailedWrites(t *testing.T) {
 			} else {
 				cloud.nicError = errors.New("response lost")
 			}
-			prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+			prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 			assert.Error(t, err)
 			assert.Empty(t, nsgTestLocations(dt, prepared).Locations)
 			cloud.groupError, cloud.nicError = nil, nil
@@ -810,6 +2387,29 @@ func TestNICPoliciesProtectsRetiringNodeLocations(t *testing.T) {
 	}
 }
 
+func TestNICPoliciesConflictCannotInheritOldLocation(t *testing.T) {
+	const old, current, shared, independent = "10.0.0.1", "10.0.0.2", "10.1.0.1", "10.1.0.2"
+	dt, cloud, node := newNSGTestTracker(t, nsgKubeService("owner-lb", "192.0.2.0/24"),
+		nsgKubeService("peer-lb", "198.51.100.0/24"), nsgKubeService("control-lb", "203.0.113.0/24"))
+	addNSGTestBackend(dt, "owner-lb", old, shared, "")
+	dt.UpdateLocationsAddresses(nsgTestLocationSync(dt, prepareNSGTest(t, dt)))
+	moved := node.DeepCopy()
+	moved.Status.Addresses[0].Address = current
+	_, err := dt.kubeClient.CoreV1().Nodes().Update(context.Background(), moved, metav1.UpdateOptions{})
+	assert.NoError(t, err)
+	cloud.nic.Properties.IPConfigurations[0].Properties.PrivateIPAddress = ptr.To(current)
+	dt.ReconcileNodeChange(node, moved)
+	dt.UpdateEndpoints("owner-lb", map[string]string{shared: old}, map[string]string{shared: current})
+	addNSGTestBackend(dt, "peer-lb", current, shared, "")
+	addNSGTestBackend(dt, "control-lb", current, independent, "")
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	req := nsgTestLocationSync(dt, prepared)
+	assert.Contains(t, req.Locations, old)
+	assert.NotContains(t, req.Locations[current].Addresses, shared)
+	assert.True(t, req.Locations[current].Addresses[independent].ServiceRef.Has("control-lb"))
+}
+
 func TestNICPoliciesKeepLocationOwnerAcrossLateACK(t *testing.T) {
 	for _, recovery := range []bool{false, true} {
 		t.Run(fmt.Sprintf("full-recovery=%t", recovery), func(t *testing.T) {
@@ -976,7 +2576,7 @@ func TestNICPoliciesRejectsAmbiguousCurrentNodeLocations(t *testing.T) {
 	assert.NoError(t, err)
 	dt.ReconcileNodeChange(nil, other)
 	work := dt.takeNICPolicyWork()
-	prepared, err := dt.prepareNICPolicies(ctx, work)
+	prepared, err := dt.prepareNICPolicies(ctx, work, false)
 	assert.ErrorContains(t, err, "multiple current Node owners")
 	assert.Empty(t, nsgTestLocationSync(dt, prepared).Locations)
 	assert.Zero(t, cloud.nicWrites)
@@ -1191,7 +2791,7 @@ func TestNICPoliciesRejectsForeignAssociationBeforeCreatingGroup(t *testing.T) {
 	cloud.nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{
 		ID: ptr.To("/subscriptions/network-sub/resourceGroups/network-rg/providers/Microsoft.Network/networkSecurityGroups/foreign"),
 	}
-	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 	assert.ErrorContains(t, err, "different NIC NSG")
 	assert.Equal(t, 0, cloud.groupWrites)
 	assert.Equal(t, 0, cloud.nicWrites)
@@ -1218,7 +2818,7 @@ func TestNICPoliciesRejectsUnownedRulesInCCMRangeWithoutWriting(t *testing.T) {
 	before := nsgCopy(cloud.groups)
 	service.Annotations[consts.ServiceAnnotationAllowedIPRanges] = "40.0.0.0/8"
 	assert.NoError(t, dt.ReconcileInboundService(service))
-	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 	assert.ErrorContains(t, err, "unexpected custom rule")
 	assert.Equal(t, 2, cloud.groupWrites)
 	assert.Equal(t, 1, cloud.nicWrites)
@@ -1274,7 +2874,7 @@ func TestNICPoliciesNodeIdentityChanges(t *testing.T) {
 			_, err = dt.kubeClient.CoreV1().Nodes().Update(context.Background(), replacement, metav1.UpdateOptions{})
 			assert.NoError(t, err)
 			dt.ReconcileNodeChange(previous, replacement)
-			proof, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+			proof, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 			assert.ErrorContains(t, err, "provider identity does not match")
 			assert.Empty(t, nsgTestLocations(dt, proof).Locations)
 			assert.Equal(t, 1, cloud.nicWrites)
@@ -1299,14 +2899,14 @@ func TestNICPoliciesLearnsUnknownNICIdentity(t *testing.T) {
 			}
 			cloud.groupError = errors.New("NSG update failed")
 			work := dt.takeNICPolicyWork()
-			prepared, err := dt.prepareNICPolicies(ctx, work)
+			prepared, err := dt.prepareNICPolicies(ctx, work, false)
 			assert.Error(t, err)
 			assert.Empty(t, resources["10.0.0.1"].nodeOwner.nicID, "failed preparation cannot establish physical ownership")
 			assert.False(t, nsgTestLocations(dt, prepared).Locations["10.0.0.1"].Addresses["10.1.0.2"].ServiceRef.Has("svc-lb"))
 
 			cloud.groupError = nil
 			work.Insert(sets.List(dt.takeNICPolicyWork())...)
-			prepared, err = dt.prepareNICPolicies(ctx, work)
+			prepared, err = dt.prepareNICPolicies(ctx, work, false)
 			assert.NoError(t, err)
 			if !assert.NotNil(t, resources["10.0.0.1"].nodeOwner) {
 				return
@@ -1373,7 +2973,7 @@ func TestNICPoliciesRequiresCompleteWriteAcknowledgment(t *testing.T) {
 	dt, cloud, _ := newNSGTestTracker(t, nsgKubeService("svc-lb", "20.0.0.0/8"))
 	addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.1", "")
 	cloud.incompleteAck = true
-	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 	assert.Error(t, err)
 	assert.Equal(t, 0, cloud.nicWrites)
 	assert.Empty(t, nsgTestLocations(dt, prepared).Locations)
@@ -1423,7 +3023,7 @@ func TestNICPoliciesRevokesLBPreparationOnLiveOwnerChanges(t *testing.T) {
 			dt.mu.Lock()
 			dt.markServiceNICPoliciesDirtyLocked("svc-lb")
 			dt.mu.Unlock()
-			_, err = dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork())
+			_, err = dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
 			if scenario == "unchanged" {
 				assert.NoError(t, err)
 			} else {
@@ -1769,7 +3369,7 @@ func TestNICPoliciesValidatesObservedLBPermission(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			work := dt.takeNICPolicyWork()
-			prepared, err := dt.prepareNICPolicies(ctx, work)
+			prepared, err := dt.prepareNICPolicies(ctx, work, false)
 			assert.Error(t, err, "observational permission must retain the original reconciliation failure")
 			want := scenario == "attached" || scenario == "unattached" || scenario == "absent" ||
 				scenario == "old owner" || scenario == "draining owner"
@@ -1824,7 +3424,7 @@ func TestNICPoliciesDiscardsFailedWriteProofForLBUpdates(t *testing.T) {
 				}
 			}
 			work := dt.takeNICPolicyWork()
-			prepared, err := dt.prepareNICPolicies(ctx, work)
+			prepared, err := dt.prepareNICPolicies(ctx, work, false)
 			assert.Error(t, err)
 			assert.Empty(t, prepared, "a failed write or identity check is not an observational plan")
 			dt.mu.Lock()
@@ -2143,7 +3743,7 @@ func TestNICPoliciesDoesNotPublishDuringProtectionRemoval(t *testing.T) {
 	var prepared map[string]*nsgPreparedNIC
 	go func() {
 		var err error
-		prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+		prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 		done <- err
 	}()
 	select {
@@ -2164,7 +3764,7 @@ func TestNICPoliciesDoesNotPublishDuringProtectionRemoval(t *testing.T) {
 }
 
 func TestNICPoliciesRevalidatesAfterAllNICWrites(t *testing.T) {
-	for _, scenario := range []string{"stable NICs", "recreated first NIC", "detached first NIC"} {
+	for _, scenario := range []string{"stable NICs", "recreated first NIC", "detached first NIC", "cancel after first NIC"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			service := nsgKubeService("svc-lb", "20.0.0.0/8")
@@ -2216,6 +3816,27 @@ func TestNICPoliciesRevalidatesAfterAllNICWrites(t *testing.T) {
 			dt.computeClientFactory = compute
 			addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.1", "")
 			addNSGTestBackend(dt, "svc-lb", "10.0.0.2", "10.2.0.1", "")
+			if scenario == "cancel after first NIC" {
+				third := secondNode.DeepCopy()
+				third.Name, third.UID = "node-3", "node-3-uid"
+				third.Status.Addresses[0].Address = "10.0.0.3"
+				setTestNodeLister(t, dt, node, secondNode, third)
+				dt.dirtyNICPolicies.Insert("10.0.0.3")
+				attempt, cancel := context.WithCancel(ctx)
+				defer cancel()
+				cloud.beforeWrite = func(context.Context) {
+					if cloud.groupWrites == 2 {
+						cloud.nic.Properties.ResourceGUID = ptr.To("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+						cancel()
+					}
+				}
+				work := dt.takeNICPolicyWork()
+				prepared, err := dt.prepareNICPolicies(attempt, work, false)
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Empty(t, prepared, "an earlier NIC has not passed final validation")
+				assert.Empty(t, nsgTestLocationSync(dt, prepared).Locations)
+				return
+			}
 			replaced := false
 			cloud.beforeWrite = func(context.Context) {
 				if scenario != "stable NICs" && !replaced && cloud.groupWrites == 2 {
@@ -2270,7 +3891,7 @@ func TestNICPoliciesDoesNotAuthorizeAReplacedNodeAfterAnInFlightWrite(t *testing
 	var prepared map[string]*nsgPreparedNIC
 	go func() {
 		var err error
-		prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+		prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 		done <- err
 	}()
 	select {
@@ -2584,7 +4205,7 @@ func TestNICPoliciesWaitsForSettledLiveLBPorts(t *testing.T) {
 			}
 			client.EXPECT().Get(gomock.Any(), "network-rg", "b-lb", nil).Return(&live, nil).Times(gets)
 			work := dt.takeNICPolicyWork()
-			prepared, err := dt.prepareNICPolicies(ctx, work)
+			prepared, err := dt.prepareNICPolicies(ctx, work, false)
 			if tt.name != "succeeded" {
 				assert.ErrorContains(t, err, "not in Succeeded provisioning state")
 				assert.Zero(t, cloud.groupWrites, "unfinished LB response cannot erase the old live-port obligation")
@@ -2596,7 +4217,7 @@ func TestNICPoliciesWaitsForSettledLiveLBPorts(t *testing.T) {
 					assert.True(t, prepared["10.0.0.1"].lbOnly)
 				}
 				live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
-				prepared, err = dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork())
+				prepared, err = dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
 			}
 			assert.NoError(t, err)
 			assert.NotEmpty(t, prepared)
@@ -2715,7 +4336,7 @@ func TestNICPoliciesReusesFailedPortReadObservation(t *testing.T) {
 	reads := make(map[string]error)
 	writes := cloud.groupWrites
 	for range 2 {
-		plan, err := dt.prepareNICPolicy(ctx, node, nodeInternalIPs(node), nodeInternalIPs(node), reads)
+		plan, err := dt.prepareNICPolicy(ctx, node, nodeInternalIPs(node), nodeInternalIPs(node), reads, false)
 		assert.ErrorContains(t, err, "LB read unavailable")
 		if assert.NotNil(t, plan) {
 			assert.True(t, plan.lbOnly)
@@ -2763,7 +4384,7 @@ func TestNICPoliciesVerifiesMissingOrStaleNodeCache(t *testing.T) {
 			dt.mu.Lock()
 			dt.markServiceNICPoliciesDirtyLocked("svc-lb")
 			dt.mu.Unlock()
-			prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork())
+			prepared, err := dt.prepareNICPolicies(ctx, dt.takeNICPolicyWork(), false)
 			switch scenario {
 			case "live read error":
 				assert.ErrorContains(t, err, "Node API unavailable")
@@ -2875,7 +4496,7 @@ func TestNICPoliciesRequiresSettledAssociationAfterUnknownWrite(t *testing.T) {
 			dt, cloud, _ := newNSGTestTracker(t, service)
 			addNSGTestBackend(dt, "svc-lb", "10.0.0.1", "10.1.0.1", "")
 			cloud.nicError, cloud.applyOnError = context.DeadlineExceeded, true
-			prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+			prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 			assert.ErrorIs(t, err, context.DeadlineExceeded)
 			assert.Empty(t, nsgTestLocations(dt, prepared).Locations)
 			cloud.nicError, cloud.applyOnError = nil, false
@@ -2893,7 +4514,7 @@ func TestNICPoliciesRequiresSettledAssociationAfterUnknownWrite(t *testing.T) {
 			if tc.foreign {
 				cloud.nic.Properties.NetworkSecurityGroup.ID = ptr.To("unrelated-nsg")
 			}
-			prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork())
+			prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
 			if tc.publish {
 				assert.NoError(t, err)
 				assert.True(t, nsgTestLocations(dt, prepared).Locations["10.0.0.1"].Addresses["10.1.0.1"].ServiceRef.Has("svc-lb"))

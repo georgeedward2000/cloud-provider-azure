@@ -309,6 +309,34 @@ func TestBuildNICSecurityRules(t *testing.T) {
 		nsgTestAccess(t, rules, "2001:db8::1", "fd00:1::10", 8080, armnetwork.SecurityRuleProtocolTCP))
 }
 
+func TestNICSecurityRulesPreservePortDestinations(t *testing.T) {
+	const shared, independent = "10.1.0.1", "10.1.0.2"
+	for _, protocol := range []string{"TCP", "UDP"} {
+		t.Run(protocol, func(t *testing.T) {
+			service := nsgTestService(8080, "TCP", "192.0.2.0/24", shared, independent)
+			old := service.ports[0]
+			target := PortMapping{Port: 9090, Protocol: protocol}
+			service.ports = append(service.ports, target)
+			ip := netip.MustParseAddr(shared)
+			service.keepOpen(nsgBackend{ip, old})
+			rules, err := buildNICSecurityRules(map[string]nsgService{"svc-lb": service}, nil)
+			assert.NoError(t, err)
+			slices.Reverse(rules)
+			observed, err := decodeNSGServices(rules)
+			assert.NoError(t, err)
+			assert.False(t, nsgPolicyCovers(observed["svc-lb"], service.sources, []PortMapping{old}, ip))
+			assert.True(t, nsgPolicyCovers(observed["svc-lb"], service.sources, []PortMapping{target}, ip))
+			assert.True(t, nsgPolicyCovers(observed["svc-lb"], service.sources, service.ports, netip.MustParseAddr(independent)))
+			assert.True(t, nsgPolicyAllowsUnrestricted(observed, nsgTestService(8080, "TCP", "", shared)))
+			rebuilt, err := buildNICSecurityRules(observed, rules)
+			assert.NoError(t, err)
+			assert.True(t, nsgRulesEqual(rules, rebuilt))
+			assert.Equal(t, armnetwork.SecurityRuleAccessAllow, nsgTestAccess(t, rebuilt, "203.0.113.1", shared, 8080, armnetwork.SecurityRuleProtocolTCP))
+			assert.Equal(t, armnetwork.SecurityRuleAccessDeny, nsgTestAccess(t, rebuilt, "203.0.113.1", independent, 8080, armnetwork.SecurityRuleProtocolTCP))
+		})
+	}
+}
+
 func TestBuildNICSecurityRulesUDP(t *testing.T) {
 	for _, family := range []struct {
 		name, destination, allowed, denied, sources, missing string
@@ -379,6 +407,51 @@ func TestBuildNICSecurityRulesConflicts(t *testing.T) {
 				assert.NoError(t, err)
 			}
 		})
+	}
+}
+
+func TestNICSourceConflicts(t *testing.T) {
+	const v4, v6 = "10.0.0.1", "fd00::1"
+	services := map[string]nsgService{
+		"a": nsgTestService(8080, "TCP", "", v4),
+		"b": nsgTestService(8080, "TCP", "0.0.0.0/0", v4),
+		"c": nsgTestService(8080, "TCP", "192.0.2.0/24", v4, "10.0.0.2"),
+		"d": nsgTestService(8080, "UDP", "192.0.2.0/24", v4),
+		"e": nsgTestService(8080, "TCP", "", v6),
+		"f": nsgTestService(8080, "TCP", "0.0.0.0/0", v6),
+	}
+	_, err := buildNICSecurityRules(services, nil)
+	var conflicts *nsgConflicts
+	if !assert.ErrorAs(t, err, &conflicts) {
+		return
+	}
+	assert.Len(t, conflicts.bindings, 5)
+	for _, uid := range []string{"a", "b", "c"} {
+		assert.Contains(t, conflicts.bindings, nsgBinding{uid, netip.MustParseAddr(v4)})
+		assert.Contains(t, conflicts.messages[uid], v4+":8080/Tcp")
+	}
+	for _, uid := range []string{"e", "f"} {
+		assert.Contains(t, conflicts.bindings, nsgBinding{uid, netip.MustParseAddr(v6)})
+		assert.Contains(t, conflicts.messages[uid], v6+":8080/Tcp")
+	}
+	assert.NotContains(t, conflicts.messages, "d")
+}
+
+func TestNICSourceConflictsWithUnknownPorts(t *testing.T) {
+	const shared = "10.1.0.1"
+	unknown := nsgService{addresses: []netip.Addr{netip.MustParseAddr(shared)}}
+	_, err := buildNICSecurityRules(map[string]nsgService{
+		"missing": unknown,
+		"other":   unknown,
+		"tcp":     nsgTestService(8080, "TCP", "192.0.2.0/24", shared),
+		"udp":     nsgTestService(9090, "UDP", "192.0.2.0/24", shared),
+		"safe":    nsgTestService(8080, "TCP", "192.0.2.0/24", "10.1.0.2"),
+	}, nil)
+	var conflicts *nsgConflicts
+	if assert.ErrorAs(t, err, &conflicts) {
+		assert.Len(t, conflicts.messages, 4)
+		assert.NotContains(t, conflicts.messages, "safe")
+		assert.Contains(t, conflicts.messages["udp"], "backend ports are unavailable")
 	}
 }
 

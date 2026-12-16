@@ -72,6 +72,8 @@ type nsgPreparedNIC struct {
 	group            *armnetwork.SecurityGroup
 	associationID    string
 	lbOnly           bool
+	conflicts        *nsgConflicts
+	lbRepairs        map[string]nsgService
 }
 
 type nsgObservedNIC struct {
@@ -261,7 +263,82 @@ func (dt *DiffTracker) completeLBWriteLocked(uid string) {
 	}
 }
 
-func (dt *DiffTracker) nicPolicyContributionsLocked(currentLocations, retainedLocations []string, observed map[string]nsgService) map[string]nsgService {
+func (op *ServiceOperationState) includeServingPorts(ports, observed []PortMapping) []PortMapping {
+	previous := observed
+	if op.LastAppliedConfig != nil {
+		previous = nsgPortMappings(op.LastAppliedConfig.InboundConfig)
+	}
+	portSets := [][]PortMapping{previous, op.RetainedBackendPorts}
+	if op.InFlightConfig != nil {
+		portSets = append(portSets, nsgPortMappings(op.InFlightConfig.InboundConfig))
+	}
+	for _, extra := range portSets {
+		for _, port := range extra {
+			if !slices.Contains(ports, port) {
+				ports = append(ports, port)
+			}
+		}
+	}
+	return ports
+}
+
+// Only a rule covering all destinations can be retained as a Service-wide
+// historical port. Live, attempted and in-flight LB ports are added separately.
+func (s nsgService) commonPorts() []PortMapping {
+	if len(s.open) == 0 {
+		return s.ports
+	}
+	return slices.DeleteFunc(slices.Clone(s.ports), func(port PortMapping) bool {
+		return slices.ContainsFunc(s.addresses, func(ip netip.Addr) bool { return s.open[nsgBackend{ip, port}] })
+	})
+}
+
+func (s nsgService) retainAddresses(addresses []netip.Addr) nsgService {
+	if s.sources != nil {
+		cloned := false
+		for _, ip := range addresses {
+			if _, protected := slices.BinarySearchFunc(s.addresses, ip, netip.Addr.Compare); !protected {
+				if !cloned {
+					s.open = maps.Clone(s.open)
+					cloned = true
+				}
+				for _, port := range s.ports {
+					s.keepOpen(nsgBackend{ip, port})
+				}
+			}
+		}
+	}
+	s.addresses = addresses
+	return s
+}
+
+func (op *ServiceOperationState) retainedNICPolicy(installed nsgService, addresses []netip.Addr) nsgService {
+	var ports []PortMapping
+	if op.NSGPrepared && (op.State == StateNotStarted || op.State == StateUpdateInProgress) {
+		ports = nsgPortMappings(op.Config.InboundConfig)
+	}
+	ports = op.includeServingPorts(ports, nil)
+	if installed.sources != nil && op.LastAppliedConfig != nil && op.State != StateDeletionPending && op.State != StateDeletionInProgress {
+		// An acknowledged LB move can precede removal of its old NSG ports.
+		requested := nsgPortMappings(op.Config.InboundConfig)
+		installed.ports = slices.DeleteFunc(slices.Clone(installed.ports), func(port PortMapping) bool {
+			return !slices.Contains(ports, port) && !slices.Contains(requested, port)
+		})
+		if len(installed.ports) == 0 {
+			installed.sources = nil
+		}
+	}
+	if installed.sources == nil {
+		installed.ports = ports
+	} else {
+		installed.openPorts = slices.DeleteFunc(ports, func(port PortMapping) bool {
+			return slices.Contains(installed.ports, port)
+		})
+	}
+	return installed.retainAddresses(addresses)
+}
+
+func (dt *DiffTracker) nicPolicyAddressesLocked(currentLocations, retainedLocations []string, observed map[string]nsgService) map[string]sets.Set[netip.Addr] {
 	addresses := make(map[string]sets.Set[netip.Addr])
 	add := func(uid, address string, published bool) {
 		uid = strings.ToLower(uid)
@@ -304,29 +381,31 @@ func (dt *DiffTracker) nicPolicyContributionsLocked(currentLocations, retainedLo
 			}
 		}
 	}
+	return addresses
+}
+
+func (dt *DiffTracker) nicPolicyContributionsLocked(currentLocations, retainedLocations []string, observed map[string]nsgService) map[string]nsgService {
+	addresses := dt.nicPolicyAddressesLocked(currentLocations, retainedLocations, observed)
 	result := make(map[string]nsgService)
 	for uid, ips := range addresses {
 		service := observed[uid]
-		if op := dt.pendingServiceOps[uid]; op != nil && op.Config.InboundConfig != nil {
-			service.sources = op.Config.InboundConfig.AllowedIPRanges
-			service.ports = nsgPortMappings(op.Config.InboundConfig)
-			previous := observed[uid].ports
-			if op.LastAppliedConfig != nil {
-				previous = nsgPortMappings(op.LastAppliedConfig.InboundConfig)
-			}
-			portSets := [][]PortMapping{previous, op.RetainedBackendPorts}
-			if op.InFlightConfig != nil {
-				portSets = append(portSets, nsgPortMappings(op.InFlightConfig.InboundConfig))
-			}
-			for _, extra := range portSets {
-				for _, port := range extra {
-					if !slices.Contains(service.ports, port) {
-						service.ports = append(service.ports, port)
-					}
-				}
+		sorted := slices.SortedFunc(maps.Keys(ips), netip.Addr.Compare)
+		op := dt.pendingServiceOps[uid]
+		switch {
+		case op == nil || op.Config.InboundConfig == nil:
+			// A rejected recovery cannot extend an observed rule to other published IPs.
+			service = service.retainAddresses(sorted)
+			service.untracked = true
+		case op.State == StateDeletionPending || op.State == StateDeletionInProgress:
+			// Config can describe a queued recreate, not the membership being drained.
+			service = op.retainedNICPolicy(service, sorted)
+		default:
+			service = nsgService{
+				addresses: sorted,
+				sources:   op.Config.InboundConfig.AllowedIPRanges,
+				ports:     op.includeServingPorts(nsgPortMappings(op.Config.InboundConfig), service.commonPorts()),
 			}
 		}
-		service.addresses = slices.SortedFunc(maps.Keys(ips), netip.Addr.Compare)
 		slices.SortFunc(service.ports, func(a, b PortMapping) int {
 			if order := strings.Compare(a.Protocol, b.Protocol); order != 0 {
 				return order
@@ -663,6 +742,9 @@ func (dt *DiffTracker) recoverServingInboundConfig(uid string, lb *armnetwork.Lo
 		config.AllowedIPRanges = slices.Clone(policy.sources)
 		for _, ip := range policy.addresses {
 			if published.Has(ip.String()) {
+				if !nsgPolicyCovers(policy, policy.sources, ports, ip) {
+					return nil, fmt.Errorf("serving LB %q has incomplete source-policy coverage", uid)
+				}
 				covered.Insert(ip.String())
 			}
 		}
@@ -731,10 +813,13 @@ func (dt *DiffTracker) prepareNICPolicyInitialization(services map[string]*v1.Se
 					if !slices.ContainsFunc(policy.addresses, func(ip netip.Addr) bool { return published[uid].Has(ip.String()) }) {
 						continue
 					}
-					for _, port := range policy.ports {
-						if !slices.Contains(op.RetainedBackendPorts, port) {
-							op.RetainedBackendPorts = append(op.RetainedBackendPorts, port)
-						}
+					ports := policy.commonPorts()
+					if op.RetainedBackendPorts == nil {
+						op.RetainedBackendPorts = slices.Clone(ports)
+					} else {
+						op.RetainedBackendPorts = slices.DeleteFunc(op.RetainedBackendPorts, func(port PortMapping) bool {
+							return !slices.Contains(ports, port)
+						})
 					}
 				}
 				dt.pendingServiceOps[uid] = op
@@ -786,7 +871,7 @@ func (dt *DiffTracker) takeNICPolicyWork() sets.Set[string] {
 	return work
 }
 
-func (dt *DiffTracker) prepareNICPolicies(ctx context.Context, work sets.Set[string]) (map[string]*nsgPreparedNIC, error) {
+func (dt *DiffTracker) prepareNICPolicies(ctx context.Context, work sets.Set[string], retry bool) (map[string]*nsgPreparedNIC, error) {
 	result := make(map[string]*nsgPreparedNIC)
 	locations := sets.List(work)
 	if len(locations) == 0 {
@@ -942,20 +1027,17 @@ func (dt *DiffTracker) prepareNICPolicies(ctx context.Context, work sets.Set[str
 			return result, errors.Join(combined, err)
 		}
 		mc := metrics.NewMetricContext("nsg", "reconcile_nic", dt.config.ResourceGroup, dt.config.networkResourceSubscriptionID(), dt.config.ServiceGatewayResourceName)
-		plan, err := dt.prepareNICPolicy(ctx, node, currentLocations, ownedLocations, portReads)
+		plan, err := dt.prepareNICPolicy(ctx, node, currentLocations, ownedLocations, portReads, retry)
 		mc.ObserveOperationWithResult(err == nil)
 		if err != nil {
 			dt.reportNICPolicyError(ownedLocations, err)
 			combined = errors.Join(combined, fmt.Errorf("node %q source policies: %w", name, err))
-			if plan == nil || !plan.lbOnly {
+			if plan == nil || !plan.lbOnly && plan.conflicts == nil {
 				continue
 			}
 		}
 		if plan == nil {
 			continue
-		}
-		for _, location := range ownedLocations {
-			result[location] = plan
 		}
 		plans = append(plans, plan)
 	}
@@ -964,10 +1046,10 @@ func (dt *DiffTracker) prepareNICPolicies(ctx context.Context, work sets.Set[str
 		if err := dt.validateNICPolicy(ctx, plan); err != nil {
 			dt.reportNICPolicyError(plan.locations, err)
 			combined = errors.Join(combined, err)
-			for _, location := range plan.locations {
-				delete(result, location)
-			}
 			continue
+		}
+		for _, location := range plan.locations {
+			result[location] = plan
 		}
 		if plan.lbOnly {
 			continue
@@ -1022,8 +1104,12 @@ func (dt *DiffTracker) finishNICPolicyWorkLocked(work sets.Set[string], preparat
 		}
 		for uid, ready := range readiness {
 			if ready {
-				dt.pendingServiceOps[uid].NSGPrepared = true
-				dt.triggerServiceUpdater()
+				op := dt.pendingServiceOps[uid]
+				op.NSGPrepared = true
+				// Completion and retry timers already requeue non-dispatchable work.
+				if !op.CreationFailedTerminal && op.InFlightConfig == nil && !time.Now().Before(op.NextRetryAt) {
+					dt.triggerServiceUpdater()
+				}
 			}
 		}
 		for _, resources := range []map[string]NRPLocation{dt.NRPResources.Locations, dt.pendingLocationUpdates} {
@@ -1043,7 +1129,256 @@ func (dt *DiffTracker) finishNICPolicyWorkLocked(work sets.Set[string], preparat
 	}
 }
 
-func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, currentLocations, locations []string, portReads map[string]error) (*nsgPreparedNIC, error) {
+// A Service reference publishes all its ports at one IP. Remove only new
+// contested references; withdrawals still need the last acknowledged protection.
+func (c *nsgConflicts) withholdNew(services, retained map[string]nsgService) {
+	for uid := range c.messages {
+		service := services[uid]
+		service.addresses = slices.DeleteFunc(service.addresses, func(ip netip.Addr) bool {
+			if _, contested := c.bindings[nsgBinding{uid, ip}]; !contested {
+				return false
+			}
+			_, published := slices.BinarySearchFunc(retained[uid].addresses, ip, netip.Addr.Compare)
+			return !published
+		})
+		if len(service.addresses) == 0 {
+			delete(services, uid)
+		} else {
+			services[uid] = service
+		}
+	}
+}
+
+func (plan *nsgPreparedNIC) isolateConflicts(conflicts *nsgConflicts, retained, observed, repairs map[string]nsgService) bool {
+	uids := slices.Sorted(maps.Keys(plan.services))
+	conflicts.withholdNew(plan.services, retained)
+
+	// A repair must not relax retiring ports before the LB responds.
+	// For other conflicts between live bindings, defer only the changed owners.
+	hold := sets.New[string]()
+	for uid := range plan.lbRepairs {
+		hold.Insert(uid)
+	}
+	for uid, target := range repairs {
+		// A frontend-only retry has no retiring backend. Fully prepare
+		// independent IPs instead of relying on target-only evidence.
+		if conflicts.messages[uid] != "" && nsgPolicyAllowsUnrestricted(nil, target) &&
+			slices.ContainsFunc(plan.services[uid].ports, func(port PortMapping) bool { return !slices.Contains(target.ports, port) }) {
+			hold.Insert(uid)
+		}
+	}
+	live := make(map[nsgBackend]int)
+	for uid := range conflicts.messages {
+		retained[uid].forEachBackend(func(key nsgBackend, _ bool) {
+			if _, contested := conflicts.bindings[nsgBinding{uid, key.address}]; contested {
+				live[key]++
+			}
+		})
+	}
+	preserve := func(uid string, key nsgBackend) {
+		service, prior := plan.services[uid], retained[uid]
+		if !nsgPolicyRestricts(service.sources, key.address) || nsgPolicyCovers(prior, service.sources, []PortMapping{key.port}, key.address) {
+			return
+		}
+		if slices.Contains(prior.ports, key.port) && !prior.open[key] && nsgPolicyRestricts(prior.sources, key.address) {
+			hold.Insert(uid)
+			return
+		}
+		service.keepOpen(key)
+		plan.services[uid] = service
+		if len(service.open) == len(service.addresses)*len(service.ports) {
+			hold.Insert(uid)
+		}
+	}
+	visitNSGConflicts(plan.services, uids, func(first, second string, ip netip.Addr, port PortMapping) {
+		if port.Protocol == "" {
+			// The first claimant's live ports are unknown. Each port of the
+			// second claimant may be shared, but only at this IP.
+			for _, target := range plan.services[second].ports {
+				preserve(second, nsgBackend{ip, target})
+			}
+			return
+		}
+		key := nsgBackend{ip, port}
+		for _, uid := range []string{first, second} {
+			if !retained[uid].usesPort(port) {
+				hold.Insert(uid)
+			} else if live[key] > 1 {
+				preserve(uid, key)
+			}
+		}
+	})
+	if len(hold) > 0 {
+		plan.retainConflictingPolicies(conflicts, retained, hold, uids)
+	}
+	// Unknown ports have vetoed new restrictions. Only installed rules are
+	// needed for the rebuild; an untracked Service cannot publish new IPs.
+	for uid, service := range plan.services {
+		if !service.untracked {
+			continue
+		}
+		if service.ports == nil {
+			delete(plan.services, uid)
+		} else {
+			service.untracked = false
+			plan.services[uid] = service
+		}
+	}
+	for uid := range hold {
+		if repair, ok := repairs[uid]; ok {
+			if plan.lbRepairs == nil {
+				plan.lbRepairs = make(map[string]nsgService)
+			}
+			plan.lbRepairs[uid] = repair
+		}
+	}
+	for uid := range plan.services {
+		if !hold.Has(uid) {
+			return true
+		}
+	}
+	for uid, installed := range observed {
+		service := plan.services[uid]
+		if !slices.Equal(service.addresses, installed.addresses) || !slices.Equal(service.ports, installed.ports) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s nsgService) usesPort(port PortMapping) bool {
+	return slices.Contains(s.ports, port) || slices.Contains(s.openPorts, port)
+}
+
+// Retaining A's restrictions can block B's requested port, which in turn
+// keeps B's old restrictions in force. Visit each blocked owner only once.
+func (plan *nsgPreparedNIC) retainConflictingPolicies(conflicts *nsgConflicts, retained map[string]nsgService, hold sets.Set[string], uids []string) {
+	type claim struct {
+		uid        string
+		restricted bool
+	}
+	claims := make(map[nsgBackend][]claim)
+	for _, uid := range uids {
+		plan.services[uid].forEachBackend(func(key nsgBackend, restricted bool) {
+			claims[key] = append(claims[key], claim{uid, restricted})
+		})
+	}
+	pending := sets.List(hold)
+	for len(pending) > 0 {
+		uid := pending[0]
+		pending = pending[1:]
+		service := retained[uid]
+		plan.services[uid] = service
+		service.forEachBackend(func(key nsgBackend, restricted bool) {
+			for _, other := range claims[key] {
+				if other.uid == uid || !restricted && !other.restricted {
+					continue
+				}
+				conflicts.add(other.uid, uid, key.address, key.port)
+				if hold.Has(other.uid) {
+					continue
+				}
+				if _, published := slices.BinarySearchFunc(retained[other.uid].addresses, key.address, netip.Addr.Compare); published {
+					hold.Insert(other.uid)
+					pending = append(pending, other.uid)
+				}
+			}
+		})
+	}
+	conflicts.withholdNew(plan.services, retained)
+}
+
+func (dt *DiffTracker) snapshotNICObligations(locations []string, observed map[string]nsgService, conflicts *nsgConflicts) (map[string]nsgService, map[string]nsgService) {
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	retained := dt.nicPolicyContributionsLocked(nil, locations, observed)
+	candidates := make(map[string]nsgService)
+	for uid, service := range retained {
+		op := dt.pendingServiceOps[uid]
+		if op == nil || op.Config.InboundConfig == nil {
+			continue
+		}
+		// Serialize revocation with LB dispatch. Already dispatched targets
+		// and unaffected grants remain reserved in the retained policy.
+		if conflicts != nil && conflicts.messages[uid] != "" {
+			op.NSGPrepared = false
+		}
+		retained[uid] = op.retainedNICPolicy(observed[uid], service.addresses)
+		// A live LB can be retried through creation or rolled back to its
+		// applied target while another port has an unconfirmed outcome.
+		retainPolicy := observed[uid].sources != nil &&
+			op.State != StateDeletionPending && op.State != StateDeletionInProgress &&
+			(op.InFlightConfig != nil || op.State == StateCreated && op.LastAppliedConfig == nil ||
+				op.State != StateCreated && len(op.RetainedBackendPorts) != 0)
+		if dt.needsLBPreparationLocked(op) || retainPolicy {
+			candidates[uid] = nsgService{
+				addresses: service.addresses,
+				sources:   op.Config.InboundConfig.AllowedIPRanges,
+				ports:     nsgPortMappings(op.Config.InboundConfig),
+			}
+		}
+	}
+	return retained, candidates
+}
+
+// A target can already have been staged with a restriction that the next
+// update removes. Open only that target, not the still-serving old ports.
+func (plan *nsgPreparedNIC) stageOpenTargets(retained, candidates map[string]nsgService) {
+	for uid, target := range candidates {
+		prior := retained[uid]
+		if prior.sources == nil || !nsgPolicyAllowsUnrestricted(nil, target) {
+			continue
+		}
+		remaining := slices.DeleteFunc(slices.Clone(prior.ports), func(port PortMapping) bool {
+			if !slices.Contains(target.ports, port) {
+				return false
+			}
+			// Removing a restriction does not release the serving tuple.
+			prior.openPorts = append(prior.openPorts, port)
+			return true
+		})
+		if len(remaining) == 0 {
+			continue
+		}
+		prior.ports = remaining
+		retained[uid] = prior
+		if plan.lbRepairs == nil {
+			plan.lbRepairs = make(map[string]nsgService)
+		}
+		plan.lbRepairs[uid] = target
+	}
+}
+
+func filterLBRepairs(candidates, policies map[string]nsgService) {
+	for uid, candidate := range candidates {
+		if nsgPolicyAllowsUnrestricted(policies, candidate) {
+			continue
+		}
+		if len(candidate.addresses) == 0 || slices.ContainsFunc(candidate.addresses, func(ip netip.Addr) bool {
+			return !nsgPolicyCovers(policies[uid], candidate.sources, candidate.ports, ip)
+		}) {
+			delete(candidates, uid)
+		}
+	}
+}
+
+// A Service change between snapshots can invalidate the proposed rules, not
+// just publication permission. Check it under the same lock as LB dispatch.
+func (dt *DiffTracker) beginNICPolicyWrite(locations []string, services map[string]nsgService) bool {
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if slices.ContainsFunc(locations, dt.dirtyNICPolicies.Has) {
+		return false
+	}
+	for uid := range services {
+		if op := dt.pendingServiceOps[uid]; op != nil {
+			op.NSGPrepared = false
+		}
+	}
+	return true
+}
+
+func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, currentLocations, locations []string, portReads map[string]error, retry bool) (*nsgPreparedNIC, error) {
 	nodeIPs := nodeInternalIPs(node)
 	target, nic, vmss, err := dt.primaryNIC(ctx, node)
 	owner := nsgNICOwner(node, target, nic)
@@ -1059,6 +1394,11 @@ func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, curr
 	current, err := dt.readGroup(ctx, dt.groupName(target))
 	if err != nil {
 		return nil, err
+	}
+	attached := nic.Properties.NetworkSecurityGroup != nil &&
+		strings.EqualFold(ptr.Deref(nic.Properties.NetworkSecurityGroup.ID, ""), dt.groupID(target))
+	if attached && current == nil {
+		return nil, fmt.Errorf("attached NIC NSG %q was not found", dt.groupName(target))
 	}
 	var existing []*armnetwork.SecurityRule
 	if current != nil {
@@ -1119,9 +1459,31 @@ func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, curr
 	if nic.Properties.NetworkSecurityGroup != nil {
 		plan.associationID = ptr.Deref(nic.Properties.NetworkSecurityGroup.ID, "")
 	}
-	needRules := false
-	for _, service := range services {
+	needRules, relaxing := false, false
+	for uid, service := range services {
 		needRules = needRules || service.sources != nil
+		if prior := observed[uid]; !relaxing && prior.sources != nil && (service.sources == nil || !slices.Equal(prior.sources, service.sources)) {
+			relaxing = slices.ContainsFunc(prior.addresses, func(ip netip.Addr) bool {
+				return nsgPolicyRestricts(prior.sources, ip) && !nsgPolicyRestricts(service.sources, ip)
+			})
+		}
+	}
+	if relaxing && err == nil {
+		// The conflict can disappear before the LB confirms a retiring port.
+		// Check both the old protection and the open target in the first build.
+		retained, candidates := dt.snapshotNICObligations(locations, observed, nil)
+		plan.stageOpenTargets(retained, candidates)
+		for uid, target := range plan.lbRepairs {
+			// New IPs still contend for the target, but do not inherit old rules.
+			prior := retained[uid].retainAddresses(services[uid].addresses)
+			for _, port := range target.ports {
+				if !prior.usesPort(port) {
+					prior.openPorts = append(prior.openPorts, port)
+				}
+			}
+			services[uid] = prior
+			needRules = true
+		}
 	}
 	state := ptr.Deref(nic.Properties.ProvisioningState, "")
 	if state != armnetwork.ProvisioningStateSucceeded && state != armnetwork.ProvisioningStateFailed {
@@ -1138,14 +1500,17 @@ func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, curr
 			return nil, err
 		}
 	}
-	attached := nic.Properties.NetworkSecurityGroup != nil &&
-		strings.EqualFold(ptr.Deref(nic.Properties.NetworkSecurityGroup.ID, ""), dt.groupID(target))
 	var rules []*armnetwork.SecurityRule
 	if err == nil {
 		rules, err = buildNICSecurityRules(services, existing)
 	}
 	if err != nil {
-		if state != armnetwork.ProvisioningStateSucceeded || attached && current == nil {
+		plan.lbRepairs = nil
+		var conflicts *nsgConflicts
+		errors.As(err, &conflicts)
+		settled := state == armnetwork.ProvisioningStateSucceeded &&
+			(current == nil || ptr.Deref(current.Properties.ProvisioningState, "") == armnetwork.ProvisioningStateSucceeded)
+		if !settled && conflicts == nil {
 			return nil, err
 		}
 		if nic.Properties.NetworkSecurityGroup != nil {
@@ -1158,61 +1523,59 @@ func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, curr
 			if observationErr != nil {
 				return nil, errors.Join(err, observationErr)
 			}
-			if ptr.Deref(current.Properties.ProvisioningState, "") != armnetwork.ProvisioningStateSucceeded ||
-				!strings.EqualFold(ptr.Deref(current.Location, ""), ptr.Deref(nic.Location, dt.config.Location)) ||
+			if !strings.EqualFold(ptr.Deref(current.Location, ""), ptr.Deref(nic.Location, dt.config.Location)) ||
 				!nsgRulesEqual(confirmed, existing) {
 				return nil, err
 			}
 		}
-		if !attached {
-			observed = nil
+		effective := observed
+		if !attached || !settled {
+			effective = nil
 		}
-		candidates := make(map[string]nsgService)
-		dt.mu.Lock()
-		for uid, service := range dt.nicPolicyContributionsLocked(nil, locations, nil) {
-			if op := dt.pendingServiceOps[uid]; dt.needsLBPreparationLocked(op) {
-				candidates[uid] = nsgService{
-					addresses: service.addresses,
-					sources:   op.Config.InboundConfig.AllowedIPRanges,
-					ports:     nsgPortMappings(op.Config.InboundConfig),
-				}
+		retained, candidates := dt.snapshotNICObligations(locations, observed, conflicts)
+		if conflicts != nil {
+			plan.stageOpenTargets(retained, candidates)
+		}
+		filterLBRepairs(candidates, effective)
+		if conflicts != nil {
+			rebuild := plan.isolateConflicts(conflicts, retained, observed, candidates)
+			// A failed observation grants no permission. On retry, even
+			// unchanged rules need a confirmed repair before LB dispatch.
+			if rebuild || retry && !settled && len(plan.lbRepairs) != 0 {
+				rules, err = buildNICSecurityRules(services, existing)
 			}
 		}
-		dt.mu.Unlock()
-		for uid, candidate := range candidates {
-			if nsgPolicyAllowsUnrestricted(observed, candidate) {
-				continue
+		if err != nil {
+			if !settled || len(candidates) == 0 {
+				return nil, err
 			}
-			covered := len(candidate.addresses) > 0
-			for _, address := range candidate.addresses {
-				if !nsgPolicyCovers(observed[uid], candidate.sources, candidate.ports, address) {
-					covered = false
-					break
-				}
-			}
-			if !covered {
-				delete(candidates, uid)
+			plan.lbRepairs = nil
+			plan.services, plan.lbOnly = candidates, true
+			return plan, err
+		}
+		plan.conflicts = conflicts
+		needRules = false
+		for _, service := range services {
+			if service.sources != nil && slices.ContainsFunc(service.addresses, service.hasRule) {
+				needRules = true
+				break
 			}
 		}
-		if len(candidates) == 0 {
-			return nil, err
+		filterLBRepairs(plan.lbRepairs, services)
+		if !needRules && current == nil {
+			if !settled {
+				return nil, conflicts
+			}
+			return plan, conflicts
 		}
-		plan.services, plan.lbOnly = candidates, true
-		return plan, err
 	}
 	desired, changed, err := dt.desiredGroup(current, target, node.Name, ptr.Deref(nic.Location, dt.config.Location), rules)
 	if err != nil {
 		return nil, err
 	}
 	updateAssociation := needRules && !attached || attached && state == armnetwork.ProvisioningStateFailed
-	if changed || updateAssociation {
-		dt.mu.Lock()
-		for uid := range services {
-			if op := dt.pendingServiceOps[uid]; op != nil {
-				op.NSGPrepared = false
-			}
-		}
-		dt.mu.Unlock()
+	if (changed || updateAssociation) && !dt.beginNICPolicyWrite(locations, services) {
+		return nil, nil
 	}
 	if changed {
 		plan.group, err = dt.writeGroup(ctx, desired)
@@ -1275,6 +1638,9 @@ func (dt *DiffTracker) prepareNICPolicy(ctx context.Context, node *v1.Node, curr
 		if err != nil {
 			return nil, err
 		}
+	}
+	if plan.conflicts != nil {
+		return plan, plan.conflicts
 	}
 	return plan, nil
 }
@@ -1401,6 +1767,9 @@ func (dt *DiffTracker) nicPreparationCoversLocked(preparation map[string]*nsgPre
 		}
 	}
 	config := op.Config.InboundConfig
+	if repair, ok := plan.lbRepairs[uid]; ok && config != nil {
+		return nsgPolicyCovers(repair, config.AllowedIPRanges, nsgPortMappings(config), ip.Unmap())
+	}
 	if config == nil || !nsgPolicyCovers(plan.services[uid], config.AllowedIPRanges, nsgPortMappings(config), ip.Unmap()) {
 		return false
 	}
@@ -1440,8 +1809,20 @@ func (dt *DiffTracker) canPublishInboundLocked(preparation map[string]*nsgPrepar
 	if op == nil || op.Config.InboundConfig == nil {
 		return false
 	}
-	if plan := preparation[location]; plan != nil && plan.lbOnly {
-		return false
+	if plan := preparation[location]; plan != nil {
+		if _, repair := plan.lbRepairs[uid]; plan.lbOnly || repair {
+			return false
+		}
+		if plan.conflicts != nil && plan.conflicts.messages[uid] != "" {
+			ip, err := netip.ParseAddr(address)
+			if _, contested := plan.conflicts.bindings[nsgBinding{uid, ip.Unmap()}]; contested {
+				return false
+			}
+			_, admitted := slices.BinarySearchFunc(plan.services[uid].addresses, ip.Unmap(), netip.Addr.Compare)
+			if err != nil || !admitted {
+				return false
+			}
+		}
 	}
 	if !dt.nicPreparationCoversLocked(preparation, location, address, uid) {
 		dt.dirtyNICPolicies.Insert(location)
@@ -1465,33 +1846,50 @@ func (dt *DiffTracker) pruneNICPolicies(ctx context.Context, preparation map[str
 		}
 		seen.Insert(plan)
 		dt.mu.Lock()
-		stale := false
-		for _, location := range plan.locations {
-			stale = stale || dt.dirtyNICPolicies.Has(location)
-		}
-		services := dt.nicPolicyContributionsLocked(plan.currentLocations, plan.locations, plan.services)
-		dt.mu.Unlock()
-		if stale {
+		if slices.ContainsFunc(plan.locations, dt.dirtyNICPolicies.Has) {
+			dt.mu.Unlock()
 			continue
+		}
+		var services map[string]nsgService
+		if plan.conflicts == nil && len(plan.lbRepairs) == 0 {
+			services = dt.nicPolicyContributionsLocked(plan.currentLocations, plan.locations, plan.services)
+			dt.mu.Unlock()
+		} else {
+			addresses := dt.nicPolicyAddressesLocked(plan.currentLocations, plan.locations, plan.services)
+			dt.mu.Unlock()
+			// An ACK may retire protection, but cannot admit previously refused
+			// bindings or policy changes. They need a new preparation.
+			services = make(map[string]nsgService, len(plan.services))
+			for uid, prepared := range plan.services {
+				remaining := addresses[uid]
+				if len(remaining) == 0 {
+					continue
+				}
+				retired := func(ip netip.Addr) bool { return !remaining.Has(ip) }
+				if slices.ContainsFunc(prepared.addresses, retired) {
+					prepared.addresses = slices.DeleteFunc(slices.Clone(prepared.addresses), retired)
+				}
+				if len(prepared.addresses) != 0 {
+					services[uid] = prepared
+				}
+			}
 		}
 		if plan.group == nil || maps.EqualFunc(services, plan.services, func(a, b nsgService) bool {
 			return (a.sources == nil) == (b.sources == nil) &&
 				slices.Equal(a.sources, b.sources) && slices.Equal(a.ports, b.ports) && slices.Equal(a.addresses, b.addresses)
 		}) {
-			work.Delete(plan.currentLocations...)
+			if plan.conflicts == nil {
+				work.Delete(plan.currentLocations...)
+			}
 			continue
 		}
 		rules, err := buildNICSecurityRules(services, plan.group.Properties.SecurityRules)
 		if err == nil && !nsgRulesEqual(rules, plan.group.Properties.SecurityRules) {
 			err = dt.validateNICPolicy(ctx, plan)
 			if err == nil {
-				dt.mu.Lock()
-				for uid := range services {
-					if op := dt.pendingServiceOps[uid]; op != nil {
-						op.NSGPrepared = false
-					}
+				if !dt.beginNICPolicyWrite(plan.locations, services) {
+					continue
 				}
-				dt.mu.Unlock()
 				var desired armnetwork.SecurityGroup
 				desired, _, err = dt.desiredGroup(plan.group, plan.target, plan.owner.name, ptr.Deref(plan.group.Location, ""), rules)
 				if err == nil {
@@ -1507,7 +1905,9 @@ func (dt *DiffTracker) pruneNICPolicies(ctx context.Context, preparation map[str
 			}
 		} else {
 			plan.services = services
-			work.Delete(plan.currentLocations...)
+			if plan.conflicts == nil {
+				work.Delete(plan.currentLocations...)
+			}
 		}
 	}
 	return combined
@@ -1515,10 +1915,17 @@ func (dt *DiffTracker) pruneNICPolicies(ctx context.Context, preparation map[str
 
 func (dt *DiffTracker) reportNICPolicyError(locations []string, err error) {
 	dt.logger.V(4).Info("Could not reconcile NIC source policies; retrying with locations", "err", err)
+	var conflicts *nsgConflicts
+	errors.As(err, &conflicts)
 	dt.mu.Lock()
-	services := dt.nicPolicyContributionsLocked(locations, locations, nil)
-	configs := make([]ServiceConfig, 0, len(services))
-	for uid := range services {
+	var uids []string
+	if conflicts != nil {
+		uids = slices.Sorted(maps.Keys(conflicts.messages))
+	} else {
+		uids = slices.Collect(maps.Keys(dt.nicPolicyContributionsLocked(locations, locations, nil)))
+	}
+	configs := make([]ServiceConfig, 0, len(uids))
+	for _, uid := range uids {
 		if op := dt.pendingServiceOps[uid]; op != nil {
 			configs = append(configs, op.Config)
 		}
@@ -1532,6 +1939,9 @@ func (dt *DiffTracker) reportNICPolicyError(locations []string, err error) {
 	for _, config := range configs {
 		uid, kind, valid := serviceIdentity(config.ServiceName)
 		if valid && kind == Inbound && config.Namespace != "" && config.Name != "" {
+			if conflicts != nil {
+				message = conflicts.messages[config.ServiceName]
+			}
 			dt.recordEvent(&v1.Service{ObjectMeta: metav1.ObjectMeta{
 				Namespace: config.Namespace, Name: config.Name, UID: types.UID(uid),
 			}}, v1.EventTypeWarning, reason, message)

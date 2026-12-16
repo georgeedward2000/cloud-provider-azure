@@ -19,6 +19,7 @@ package servicegateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -32,8 +33,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 
@@ -177,6 +180,39 @@ func checkNICNSGPolicies(uid, source string, addresses map[string][]string, port
 		return nil, fmt.Errorf("found %d protected NICs, want %d", len(found), len(addresses))
 	}
 	return found, nil
+}
+
+func ipv6ServiceFamilyUnavailable(err error) bool {
+	var status *apierrors.StatusError
+	if !errors.As(err, &status) || !apierrors.IsInvalid(err) {
+		return false
+	}
+	details := status.ErrStatus.Details
+	if details == nil || details.Kind != "Service" || len(details.Causes) != 1 {
+		return false
+	}
+	cause := details.Causes[0]
+	return cause.Type == metav1.CauseTypeFieldValueInvalid && cause.Field == "spec.ipFamilies[0]" &&
+		cause.Message == `Invalid value: "IPv6": not configured on this cluster`
+}
+
+func nicNSGReadyNodes(nodes []v1.Node, family v1.IPFamily) []string {
+	var selected []string
+	for i := range nodes {
+		node := &nodes[i]
+		if node.Spec.Unschedulable || !slices.ContainsFunc(node.Status.Conditions, func(condition v1.NodeCondition) bool {
+			return condition.Type == v1.NodeReady && condition.Status == v1.ConditionTrue
+		}) {
+			continue
+		}
+		for _, address := range node.Status.Addresses {
+			if address.Type == v1.NodeInternalIP && ipFamily(address.Address) == family {
+				selected = append(selected, node.Name)
+				break
+			}
+		}
+	}
+	return selected
 }
 
 // Edge cases around the inbound service shape: a service with many distinct ports, and several
@@ -352,11 +388,11 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 	})
 
 	Context("managed NIC source policies", Label("SLB-NIC-NSG"), func() {
-		newService := func(name, source string, family v1.IPFamily, targetPort int32) *v1.Service {
+		newService := func(name, app, source string, family v1.IPFamily, targetPort int32) *v1.Service {
 			svc := &v1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
 				Spec: v1.ServiceSpec{
-					Type: v1.ServiceTypeLoadBalancer, Selector: map[string]string{"app": "nsg-backend"},
+					Type: v1.ServiceTypeLoadBalancer, Selector: map[string]string{"app": app},
 					IPFamilies: []v1.IPFamily{family},
 					Ports:      []v1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(targetPort), Protocol: v1.ProtocolTCP}},
 				},
@@ -365,6 +401,9 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 				svc.Annotations = map[string]string{consts.ServiceAnnotationAllowedIPRanges: source}
 			}
 			created, err := cs.CoreV1().Services(ns.Name).Create(context.Background(), svc, metav1.CreateOptions{})
+			if family == v1.IPv6Protocol && name == "unrestricted" && ipv6ServiceFamilyUnavailable(err) {
+				Skip("requires an IPv6 Service CIDR")
+			}
 			Expect(err).NotTo(HaveOccurred())
 			sourcePolicyUIDs = append(sourcePolicyUIDs, string(created.UID))
 			return created
@@ -387,21 +426,7 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 				ctx := context.Background()
 				nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 				Expect(err).NotTo(HaveOccurred())
-				var selected []string
-				for _, node := range nodes.Items {
-					ready := false
-					for _, condition := range node.Status.Conditions {
-						ready = ready || condition.Type == v1.NodeReady && condition.Status == v1.ConditionTrue
-					}
-					for _, address := range node.Status.Addresses {
-						ip, err := netip.ParseAddr(address.Address)
-						if ready && !node.Spec.Unschedulable && address.Type == v1.NodeInternalIP && err == nil &&
-							ip.Is6() == (family == v1.IPv6Protocol) {
-							selected = append(selected, node.Name)
-							break
-						}
-					}
-				}
+				selected := nicNSGReadyNodes(nodes.Items, family)
 				if len(selected) < 2 {
 					Skip(fmt.Sprintf("requires two Ready nodes with %s addresses", family))
 				}
@@ -430,7 +455,7 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 				if len(addresses) != len(selected) {
 					Skip(fmt.Sprintf("requires %s Pod addresses on both nodes", family))
 				}
-				service := newService("source-policy", initial, family, 8080)
+				service := newService("source-policy", "nsg-backend", initial, family, 8080)
 				uid := string(service.UID)
 				By("Verifying source rules and the NIC-side associations before accepting membership")
 				var ids map[string]string
@@ -500,15 +525,31 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 			Entry("IPv6", v1.IPv6Protocol, "2001:db8::/32", "2001:db9::/32"),
 		)
 
-		It("should reject overlapping backend policies and recover when their ports no longer overlap", func() {
+		DescribeTable("should reject overlapping backend policies and recover when their ports no longer overlap", func(family v1.IPFamily, source string) {
 			ctx := context.Background()
-			_, err := cs.CoreV1().Pods(ns.Name).Create(ctx,
-				makeNetexecPod("shared-nsg-pod", map[string]string{"app": "nsg-backend"}, 8080), metav1.CreateOptions{})
+			pod := makeNetexecPod("shared-nsg-pod", map[string]string{"app": "nsg-backend"}, 8080)
+			if family == v1.IPv6Protocol {
+				nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				selected := nicNSGReadyNodes(nodes.Items, family)
+				if len(selected) == 0 {
+					Skip("requires a Ready node with an IPv6 InternalIP")
+				}
+				pod.Spec.NodeName = selected[0]
+			}
+			_, err := cs.CoreV1().Pods(ns.Name).Create(ctx, pod, metav1.CreateOptions{})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
-			unrestricted := newService("unrestricted", "", v1.IPv4Protocol, 8080)
+			pod, err = cs.CoreV1().Pods(ns.Name).Get(ctx, pod.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			sharedIP := podIPOfFamily(pod, family == v1.IPv6Protocol)
+			if family == v1.IPv6Protocol && sharedIP == "" {
+				Skip("requires IPv6 Pod addresses")
+			}
+			Expect(sharedIP).NotTo(BeEmpty())
+			unrestricted := newService("unrestricted", "nsg-backend", "", family, 8080)
 			eventuallyServiceReconciled(cs, ns.Name, string(unrestricted.UID), 1, 5*time.Minute)
-			restricted := newService("restricted", "20.0.0.0/8", v1.IPv4Protocol, 8080)
+			restricted := newService("restricted", "nsg-backend", source, family, 8080)
 			Eventually(func() (bool, error) {
 				events, err := cs.CoreV1().Events(ns.Name).List(ctx, metav1.ListOptions{
 					FieldSelector: fmt.Sprintf("involvedObject.uid=%s,reason=%s", restricted.UID, consts.ServiceGatewaySourceRangeConflictReason),
@@ -523,33 +564,130 @@ var _ = Describe("SLB - Service Config Edge Cases", Label(slbTestLabel), func() 
 			}, 20*time.Second, defaultPollInterval).Should(Equal(0))
 			eventuallyServiceReconciled(cs, ns.Name, string(unrestricted.UID), 1, time.Minute)
 
+			By("Publishing a different pod on the same NIC while the conflict is active")
+			controlPod := makeNetexecPod("control-nsg-pod", map[string]string{"app": "nsg-control"}, 8080)
+			controlPod.Spec.NodeName = pod.Spec.NodeName
+			_, err = cs.CoreV1().Pods(ns.Name).Create(ctx, controlPod, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+			controlPod, err = cs.CoreV1().Pods(ns.Name).Get(ctx, controlPod.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			controlIP := podIPOfFamily(controlPod, family == v1.IPv6Protocol)
+			Expect(controlIP).NotTo(BeEmpty())
+			Expect(controlIP).NotTo(Equal(sharedIP))
+			control := newService("control", "nsg-control", "", family, 8080)
+			eventuallyServiceReconciled(cs, ns.Name, string(control.UID), 1, 5*time.Minute)
+			wantLocations, err := inboundPodAddressLocations(cs, []v1.Pod{*pod, *controlPod}, []v1.IPFamily{family})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(wantLocations).To(HaveLen(1))
+			want := map[string]string{
+				inboundServiceName(string(unrestricted.UID)): sharedIP,
+				inboundServiceName(string(control.UID)):      controlIP,
+			}
+			blocked := inboundServiceName(string(restricted.UID))
+			Consistently(func(g Gomega) {
+				locations, err := queryServiceGatewayAddressLocations()
+				g.Expect(err).NotTo(HaveOccurred())
+				seen := make(map[string]int)
+				for _, location := range locations.Value {
+					if strings.EqualFold(location.AddressUpdateAction, "Delete") {
+						continue
+					}
+					for _, address := range location.Addresses {
+						g.Expect(address.Services).NotTo(ContainElement(blocked))
+						for _, service := range address.Services {
+							if ip, ok := want[service]; ok {
+								g.Expect(ipEqual(address.Address, ip)).To(BeTrue(), "wrong backend for %s: %s", service, address.Address)
+								for nodeIP := range wantLocations {
+									g.Expect(ipEqual(location.AddressLocation, nodeIP)).To(BeTrue(), "wrong location for %s: %s", service, location.AddressLocation)
+								}
+								seen[service]++
+							}
+						}
+					}
+				}
+				for service := range want {
+					g.Expect(seen[service]).To(Equal(1), "expected one binding for %s", service)
+				}
+			}, 20*time.Second, defaultPollInterval).Should(Succeed())
+
+			By("Retiring the independent binding before resolving the conflict")
+			Expect(cs.CoreV1().Services(ns.Name).Delete(ctx, control.Name, metav1.DeleteOptions{})).To(Succeed())
+			Expect(cs.CoreV1().Pods(ns.Name).Delete(ctx, controlPod.Name, metav1.DeleteOptions{})).To(Succeed())
+			eventuallyServiceDeleted(string(control.UID), 5*time.Minute)
+			events, err := cs.CoreV1().Events(ns.Name).List(ctx, metav1.ListOptions{
+				FieldSelector: fmt.Sprintf("involvedObject.uid=%s,reason=%s", control.UID, consts.ServiceGatewaySourceRangeConflictReason),
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(events.Items).To(BeEmpty())
+			Expect(registeredAddressesMatchErr(inboundServiceName(string(restricted.UID)), nil)).To(Succeed())
+			eventuallyServiceReconciled(cs, ns.Name, string(unrestricted.UID), 1, time.Minute)
+
 			By("Correcting the overlap without a CCM restart")
 			updateService(restricted.Name, func(svc *v1.Service) {
 				svc.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
 			})
 			eventuallyServiceReconciled(cs, ns.Name, string(restricted.UID), 1, 5*time.Minute)
-			pod, err := cs.CoreV1().Pods(ns.Name).Get(ctx, "shared-nsg-pod", metav1.GetOptions{})
+			pod, err = cs.CoreV1().Pods(ns.Name).Get(ctx, "shared-nsg-pod", metav1.GetOptions{})
 			Expect(err).NotTo(HaveOccurred())
-			want := make(map[string][]string)
+			wantRules := make(map[string][]string)
 			for _, address := range pod.Status.PodIPs {
 				ip, err := netip.ParseAddr(address.IP)
 				Expect(err).NotTo(HaveOccurred())
-				if ip.Is4() {
-					want[pod.Spec.NodeName] = append(want[pod.Spec.NodeName], ip.String())
+				if ip.Is6() == (family == v1.IPv6Protocol) {
+					wantRules[pod.Spec.NodeName] = append(wantRules[pod.Spec.NodeName], ip.String())
 				}
 			}
-			Expect(want).To(HaveLen(1))
+			Expect(wantRules).To(HaveLen(1))
 			Eventually(func() error {
-				_, err := checkNICNSGPolicies(string(restricted.UID), "20.0.0.0/8", want, 9090)
+				_, err := checkNICNSGPolicies(string(restricted.UID), source, wantRules, 9090)
 				return err
 			}, 5*time.Minute, defaultPollInterval).Should(Succeed())
 			Expect(cs.CoreV1().Services(ns.Name).Delete(ctx, restricted.Name, metav1.DeleteOptions{})).To(Succeed())
 			Eventually(func() error { return serviceDeletedErr(string(restricted.UID)) },
 				5*time.Minute, defaultPollInterval).Should(Succeed())
 			eventuallyServiceReconciled(cs, ns.Name, string(unrestricted.UID), 1, time.Minute)
-		})
+		},
+			Entry("IPv4", v1.IPv4Protocol, "20.0.0.0/8"),
+			Entry("IPv6", v1.IPv6Protocol, "2001:db8::/32"),
+		)
 	})
 })
+
+func TestIPv6ServiceFamilyUnavailable(t *testing.T) {
+	invalid := func(causes ...*field.Error) error {
+		return apierrors.NewInvalid(v1.SchemeGroupVersion.WithKind("Service").GroupKind(), "test", causes)
+	}
+	path := field.NewPath("spec", "ipFamilies").Index(0)
+	missing := field.Invalid(path, v1.IPv6Protocol, "not configured on this cluster")
+	badPort := field.Invalid(field.NewPath("spec", "ports"), 0, "invalid port")
+	g := NewWithT(t)
+	g.Expect(ipv6ServiceFamilyUnavailable(invalid(missing))).To(BeTrue())
+	for _, err := range []error{nil, context.DeadlineExceeded, invalid(badPort), invalid(missing, badPort),
+		invalid(field.Invalid(path, v1.IPv4Protocol, "not configured on this cluster")),
+		invalid(field.Invalid(path, v1.IPv6Protocol, "unexpected IP family"))} {
+		g.Expect(ipv6ServiceFamilyUnavailable(err)).To(BeFalse())
+	}
+}
+
+func TestNICNSGReadyNodes(t *testing.T) {
+	dual := v1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "dual"},
+		Status: v1.NodeStatus{
+			Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}},
+			Addresses:  []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.0.1"}, {Type: v1.NodeInternalIP, Address: "fd00::1"}},
+		},
+	}
+	v4, cordoned, unready := dual.DeepCopy(), dual.DeepCopy(), dual.DeepCopy()
+	v4.Name, v4.Status.Addresses[1].Type = "v4", v1.NodeExternalIP
+	cordoned.Name, cordoned.Spec.Unschedulable = "cordoned", true
+	unready.Name, unready.Status.Conditions[0].Status = "unready", v1.ConditionFalse
+	nodes := []v1.Node{*v4, *cordoned, *unready, dual}
+	g := NewWithT(t)
+	g.Expect(nicNSGReadyNodes(nodes, v1.IPv6Protocol)).To(Equal([]string{"dual"}))
+	g.Expect(nicNSGReadyNodes(nodes, v1.IPv4Protocol)).To(Equal([]string{"v4", "dual"}))
+	g.Expect(nicNSGReadyNodes(nodes[:3], v1.IPv6Protocol)).To(BeEmpty())
+}
 
 func TestNICNSGPolicyProjection(t *testing.T) {
 	allow := nicNSGRule{

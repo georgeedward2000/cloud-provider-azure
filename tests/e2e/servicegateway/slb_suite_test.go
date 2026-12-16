@@ -773,7 +773,11 @@ func registeredAddressesFor(serviceID string) (map[string]struct{}, error) {
 		for _, addr := range location.Addresses {
 			for _, svc := range addr.Services {
 				if svc == serviceID {
-					addrs[addr.Address] = struct{}{}
+					key := addr.Address
+					if ip := net.ParseIP(key); ip != nil {
+						key = ip.String()
+					}
+					addrs[key] = struct{}{}
 					break
 				}
 			}
@@ -1117,6 +1121,7 @@ func TestEgressPodsRegisteredErr(t *testing.T) {
 		wantErrPart string
 	}{
 		{"IPv4", [][]string{{"10.1.0.1"}, {"10.1.0.2"}}, []string{"10.1.0.1", "10.1.0.2"}, 2, false, ""},
+		{"equivalent IPv6 spelling", [][]string{{"fd00::ab"}}, []string{"FD00:0:0:0:0:0:0:AB"}, 1, false, ""},
 		{"dual-stack", [][]string{{"10.1.0.1", "fd00:1::1"}, {"10.1.0.2", "fd00:1::2"}}, []string{"10.1.0.1", "fd00:1::1", "10.1.0.2", "fd00:1::2"}, 2, false, ""},
 		{"mixed families", [][]string{{"10.1.0.1"}, {"10.1.0.2", "fd00:1::2"}}, []string{"10.1.0.1", "10.1.0.2", "fd00:1::2"}, 2, false, ""},
 		{"shared address", [][]string{{"10.1.0.1"}, {"10.1.0.1"}}, []string{"10.1.0.1"}, 2, false, ""},

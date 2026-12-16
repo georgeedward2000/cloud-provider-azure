@@ -285,17 +285,8 @@ func (s *ServiceUpdater) processBatch() {
 		}
 		s.activeOps[serviceName] = true
 		s.mu.Unlock()
-		if !s.diffTracker.readyForLBUpdateLocked(serviceName) {
-			s.mu.Lock()
-			delete(s.activeOps, serviceName)
-			s.mu.Unlock()
-			continue
-		}
-
-		// Collect work based on state
-		switch opState.State {
-		case StateNotStarted:
-			if opState.CreationFailedTerminal {
+		if opState.State == StateNotStarted || opState.State == StateUpdateInProgress {
+			if opState.State == StateNotStarted && opState.CreationFailedTerminal {
 				// Parked after a non-retryable creation error; do not re-dispatch.
 				s.mu.Lock()
 				delete(s.activeOps, serviceName)
@@ -303,10 +294,22 @@ func (s *ServiceUpdater) processBatch() {
 				s.logger.V(4).Info("Skipped parked service", "serviceUID", serviceName)
 				continue
 			}
-			// Transition to CreationInProgress
+			// Arm the retry before checking NIC readiness: preparation can be revoked
+			// during backoff and must not be the only driver of a later attempt.
 			if s.retryGate(serviceName, opState) {
 				continue
 			}
+			if !s.diffTracker.readyForLBUpdateLocked(serviceName) {
+				s.mu.Lock()
+				delete(s.activeOps, serviceName)
+				s.mu.Unlock()
+				continue
+			}
+		}
+
+		// Collect work based on state
+		switch opState.State {
+		case StateNotStarted:
 			opState.State = StateCreationInProgress
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config
@@ -344,9 +347,6 @@ func (s *ServiceUpdater) processBatch() {
 			workToDo = append(workToDo, workItem{serviceName, opState.Config, StateDeletionInProgress, opState.CorrelationID, opState.TriggeringPodNamespace, opState.TriggeringPodName})
 
 		case StateUpdateInProgress:
-			if s.retryGate(serviceName, opState) {
-				continue
-			}
 			// Snapshot the desired config so OnServiceCreationComplete can detect drift.
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config

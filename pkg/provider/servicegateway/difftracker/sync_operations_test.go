@@ -17,6 +17,7 @@ limitations under the License.
 package difftracker
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -105,6 +106,36 @@ func TestLocationSyncRevalidatesPolicyAfterBaseline(t *testing.T) {
 	prepared = prepareNSGTest(t, dt)
 	request = dt.applyNICPoliciesToLocationSync(baseline, prepared)
 	assert.True(t, request.Locations["10.0.0.1"].Addresses["10.1.0.1"].ServiceRef.Has("svc-lb"))
+}
+
+func TestLocationSyncIsolatesRefusalButNotConcurrentChanges(t *testing.T) {
+	const loc, shared, independent = "10.0.0.1", "10.1.0.1", "10.1.0.2"
+	first := nsgKubeService("first-lb", "192.0.2.0/24")
+	second := nsgKubeService("second-lb", "198.51.100.0/24")
+	control := nsgKubeService("control-lb", "203.0.113.0/24")
+	dt, _, _ := newNSGTestTracker(t, first, second, control)
+	for _, uid := range []string{"first-lb", "second-lb"} {
+		addNSGTestBackend(dt, uid, loc, shared, "")
+	}
+	addNSGTestBackend(dt, "control-lb", loc, independent, "")
+	prepared, err := dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	dt.mu.Lock()
+	assert.False(t, dt.canPublishInboundLocked(prepared, loc, shared, "first-lb"))
+	assert.False(t, dt.canPublishInboundLocked(prepared, loc, shared, "second-lb"))
+	assert.False(t, dt.dirtyNICPolicies.Has(loc))
+	assert.True(t, dt.canPublishInboundLocked(prepared, loc, independent, "control-lb"))
+	dt.mu.Unlock()
+
+	baseline := dt.GetSyncLocationsAddresses()
+	assert.NoError(t, dt.ReconcileInboundService(nsgKubeService("control-lb", "192.0.2.0/24")))
+	assert.Empty(t, dt.applyNICPoliciesToLocationSync(baseline, prepared).Locations)
+	assert.Empty(t, dt.pendingLocationUpdates)
+	prepared, err = dt.prepareNICPolicies(context.Background(), dt.takeNICPolicyWork(), false)
+	assert.Error(t, err)
+	request := dt.applyNICPoliciesToLocationSync(baseline, prepared)
+	assert.NotContains(t, request.Locations[loc].Addresses, shared)
+	assert.True(t, request.Locations[loc].Addresses[independent].ServiceRef.Has("control-lb"))
 }
 
 func TestLocationSyncIncludesWithdrawalAfterBaseline(t *testing.T) {
