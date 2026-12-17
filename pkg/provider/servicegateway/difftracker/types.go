@@ -364,6 +364,8 @@ type ServiceOperationState struct {
 	InFlightConfig *ServiceConfig
 	// InFlightState identifies the dispatched operation even when pod events change State.
 	InFlightState ResourceState
+	// Deletion or a spec change can reset RetryCount before a create or update reports its retries.
+	InFlightRetryCount int
 	// EgressConfigDirty requests another informer-backed reconciliation after the current operation.
 	EgressConfigDirty bool
 	// LastAppliedConfig is the configuration last successfully applied to Azure.

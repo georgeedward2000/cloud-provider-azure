@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,6 +33,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -59,14 +64,13 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 	basename := "slb-outbound-test"
 
 	var (
-		cs clientset.Interface
-		ns *v1.Namespace
-		// Set by a spec that scales the CCM down. AfterEach restores it before the cleanup that needs
-		// a running CCM (DeferCleanup would run only after AfterEach).
-		ccmToRestore *CCMClusterClient
+		cs      clientset.Interface
+		ns      *v1.Namespace
+		restart outboundCCMRestart
 	)
 
 	BeforeEach(func() {
+		restart = outboundCCMRestart{}
 		var err error
 		cs, err = utils.CreateKubeClientSet()
 		Expect(err).NotTo(HaveOccurred())
@@ -76,14 +80,11 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 	})
 
 	AfterEach(func() {
-		if ccmToRestore != nil {
-			_ = scaleCCMDeployment(context.TODO(), ccmToRestore, 1)
-			_ = waitForCCMFullyUp(context.TODO(), ccmToRestore, CCMRecoveryTimeout)
-			ccmToRestore = nil
-		}
+		// DeferCleanup runs too late: namespace deletion needs a running CCM.
+		restoreErr := restart.restore(context.Background())
 		if cs != nil && ns != nil {
 			err := utils.DeleteNamespace(cs, ns.Name)
-			Expect(err).NotTo(HaveOccurred())
+			Expect(errors.Join(restoreErr, err)).NotTo(HaveOccurred())
 
 			By("Waiting for Azure cleanup to complete (egress gateway cleanup is slower)")
 			eventuallyAzureCleanup(6 * time.Minute)
@@ -108,18 +109,21 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 				return strings.ToLower(byoNATGatewayLink(natID))
 			}, time.Minute, defaultPollInterval).Should(Equal(strings.ToLower(serviceGatewayResourceID())))
 		}
-		startManaged := func(identity string, count int, annotations map[string]string, wanted int32) (string, egressIdleGatewayState) {
+		startManagedWithUIDs := func(identity string, count int, annotations map[string]string, wanted int32) (string, egressIdleGatewayState, []types.UID) {
 			natID := byoNATGatewayARMID(resourceGroupName, outboundServiceName(identity))
 			pipID := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
 				subscriptionID, resourceGroupName, PublicIPNameForEgress(identity))
 			resources := []string{natID, pipID, pipID + "-v6"}
 			DeferCleanup(func() { eventuallyResourcesDeleted(resources...) })
-			createEgressPodsWith(cs, ns.Name, identity, 0, count, annotations)
+			uids := createEgressPodsWith(cs, ns.Name, identity, 0, count, annotations)
 			Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
 			waitForManaged(identity, natID)
 			baseline := eventuallyEgressIdleTimeout(natID, wanted)
-			resources = append(resources, baseline.IPv4...)
-			resources = append(resources, baseline.IPv6...)
+			Expect(managedEgressAttachmentsErr(baseline, pipID, clusterHasIPv6Node(cs))).To(Succeed())
+			return natID, baseline, uids
+		}
+		startManaged := func(identity string, count int, annotations map[string]string, wanted int32) (string, egressIdleGatewayState) {
+			natID, baseline, _ := startManagedWithUIDs(identity, count, annotations, wanted)
 			return natID, baseline
 		}
 
@@ -147,24 +151,45 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 
 		It("should reject majority agreement and apply a rollout only once every pod agrees", func() {
 			identity := "idle-votes-" + ns.Name[len(ns.Name)-5:]
-			natID, baseline := startManaged(identity, 3, map[string]string{egressIdleTimeoutAnnotation: "12"}, 12)
+			natID, baseline, uids := startManagedWithUIDs(identity, 3, map[string]string{egressIdleTimeoutAnnotation: "12"}, 12)
+			checkVoters := func(votes ...string) error {
+				pods, err := cs.CoreV1().Pods(ns.Name).List(context.TODO(), metav1.ListOptions{LabelSelector: egressLabel + "=" + identity})
+				if err != nil {
+					return err
+				}
+				ips, err := rolloutVoterIPs(pods.Items, identity, uids, votes)
+				if err != nil {
+					return err
+				}
+				return registeredEgressAddressesErr(identity, natID, ips)
+			}
+			expectUnchanged := func(before egressIdleGatewayState, votes ...string) {
+				Consistently(func() (egressIdleGatewayState, error) {
+					state, err := readEgressIdleGateway(natID)
+					if err != nil {
+						return state, err
+					}
+					return state, checkVoters(votes...)
+				}, 30*time.Second, defaultPollInterval).Should(Equal(before), "rollout must preserve voter registrations, the NAT Gateway and its ETag")
+			}
+
+			Expect(checkVoters("12", "12", "12")).To(Succeed())
 			twenty := "20"
 			patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 0), &twenty)
 			eventuallyNamespaceEvent(cs, ns.Name, "EgressConfigConflict", time.Minute)
-			consistentlyEgressIdleTimeout(natID, baseline)
+			expectUnchanged(baseline, "20", "12", "12")
 			patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 1), &twenty)
-			consistentlyEgressIdleTimeout(natID, baseline)
+			expectUnchanged(baseline, "20", "20", "12")
 			patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 2), &twenty)
 			applied := eventuallyEgressIdleTimeout(natID, 20)
+			Expect(checkVoters("20", "20", "20")).To(Succeed())
 			expectEgressIdleAddressesUnchanged(baseline, applied)
 
 			By("Adding an agreeing member without another NAT rewrite")
-			createEgressPodsWith(cs, ns.Name, identity, 3, 1, map[string]string{egressIdleTimeoutAnnotation: twenty})
+			uids = append(uids, createEgressPodsWith(cs, ns.Name, identity, 3, 1, map[string]string{egressIdleTimeoutAnnotation: twenty})...)
 			Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
 			waitForManaged(identity, natID)
-			Consistently(func() (egressIdleGatewayState, error) {
-				return readEgressIdleGateway(natID)
-			}, 30*time.Second, defaultPollInterval).Should(Equal(applied))
+			expectUnchanged(applied, "20", "20", "20", "20")
 		})
 
 		It("should keep invalid members in the denominator and recover after correction or removal", func() {
@@ -176,7 +201,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			for i := 1; i < 3; i++ {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, i), &twenty)
 			}
-			consistentlyEgressIdleTimeout(natID, baseline)
+			consistentlyBlockedEgress(cs, ns.Name, identity, baseline)
 			patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 0), &twenty)
 			applied := eventuallyEgressIdleTimeout(natID, 20)
 			expectEgressIdleAddressesUnchanged(baseline, applied)
@@ -186,7 +211,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			for i := 1; i < 3; i++ {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, i), &thirty)
 			}
-			consistentlyEgressIdleTimeout(natID, applied)
+			consistentlyBlockedEgress(cs, ns.Name, identity, applied)
 			Expect(cs.CoreV1().Pods(ns.Name).Delete(context.TODO(), egressPodName(identity, 0), metav1.DeleteOptions{})).To(Succeed())
 			expectEgressIdleAddressesUnchanged(baseline, eventuallyEgressIdleTimeout(natID, 30))
 			waitForManaged(identity, natID)
@@ -201,7 +226,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			thirty, forty, fifty := "30", "40", "50"
 			patchEgressIdleTimeout(cs, ns.Name, moving, &thirty)
 			eventuallyNamespaceEvent(cs, ns.Name, "EgressConfigConflict", time.Minute)
-			consistentlyEgressIdleTimeout(sourceID, sourceBefore)
+			consistentlyBlockedEgress(cs, ns.Name, source, sourceBefore)
 			relabelEgressPod(cs, ns.Name, moving, destination, "")
 			waitForManaged(source, sourceID)
 			waitForManaged(destination, destinationID)
@@ -211,7 +236,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			for i := 0; i < 2; i++ {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(destination, i), &forty)
 			}
-			consistentlyEgressIdleTimeout(destinationID, destinationBefore)
+			consistentlyBlockedEgress(cs, ns.Name, destination, destinationBefore)
 			patchEgressIdleTimeout(cs, ns.Name, moving, &forty)
 			expectEgressIdleAddressesUnchanged(destinationBefore, eventuallyEgressIdleTimeout(destinationID, 40))
 		})
@@ -225,7 +250,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			twenty, forty := "20", "40"
 			patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 1), &twenty)
 			eventuallyNamespaceEvent(cs, ns.Name, "EgressConfigConflict", time.Minute)
-			consistentlyEgressIdleTimeout(natID, baseline)
+			consistentlyBlockedEgress(cs, ns.Name, identity, baseline)
 			Expect(cs.CoreV1().Pods(ns.Name).Delete(context.TODO(), name, metav1.DeleteOptions{})).To(Succeed())
 			Eventually(func() (bool, error) {
 				_, getErr := cs.CoreV1().Pods(ns.Name).Get(context.TODO(), name, metav1.GetOptions{})
@@ -244,7 +269,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			Expect(replacement.UID).NotTo(Equal(old.UID))
 			waitForManaged(identity, natID)
 			patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 1), &forty)
-			consistentlyEgressIdleTimeout(natID, applied)
+			consistentlyBlockedEgress(cs, ns.Name, identity, applied)
 			patchEgressIdleTimeout(cs, ns.Name, name, &forty)
 			expectEgressIdleAddressesUnchanged(baseline, eventuallyEgressIdleTimeout(natID, 40))
 		})
@@ -272,9 +297,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			for i := 0; i < 2; i++ {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, i), &requested)
 			}
-			Consistently(func() (egressIdleGatewayState, error) {
-				return readEgressIdleGateway(natID)
-			}, 30*time.Second, defaultPollInterval).Should(Equal(baseline), "BYO configuration and ETag must remain unchanged")
+			consistentlyBlockedEgress(cs, ns.Name, identity, baseline)
 			expectNoManagedNATGateway(identity)
 			deleteEgressPods(cs, ns.Name, identity)
 			eventuallyBYOUnlinked(identity, natID)
@@ -293,15 +316,11 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			Eventually(func() bool {
 				return namespaceHasEventContaining(cs, ns.Name, "EgressConfigApplied", message)
 			}, 4*time.Minute, defaultPollInterval).Should(BeTrue())
-			ccmToRestore = ccm
-			Expect(scaleCCMDeployment(context.TODO(), ccm, 0)).To(Succeed())
-			Expect(waitForCCMFullyDown(context.TODO(), ccm, GetCCMRecoveryTimeout())).To(Succeed())
+			Expect(restart.stop(context.TODO(), ccm)).To(Succeed())
 			Expect(cs.CoreV1().Events(ns.Name).DeleteCollection(context.TODO(), metav1.DeleteOptions{},
 				metav1.ListOptions{FieldSelector: "reason=EgressConfigApplied"})).To(Succeed())
 			Expect(namespaceEventAbsentErr(cs, ns.Name, "EgressConfigApplied")).To(Succeed())
-			Expect(scaleCCMDeployment(context.TODO(), ccm, 1)).To(Succeed())
-			Expect(waitForCCMFullyUp(context.TODO(), ccm, GetCCMRecoveryTimeout())).To(Succeed())
-			ccmToRestore = nil
+			Expect(restart.restore(context.TODO())).To(Succeed())
 			Eventually(func() bool {
 				return namespaceHasEventContaining(cs, ns.Name, "EgressConfigApplied", message)
 			}, 4*time.Minute, defaultPollInterval).Should(BeTrue(), "the restarted controller must reconcile before checking for no rewrite")
@@ -320,27 +339,23 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 			ccm, err := NewCCMClusterClient()
 			Expect(err).NotTo(HaveOccurred())
 			changeWhileDown := func(change func()) {
-				ccmToRestore = ccm
-				Expect(scaleCCMDeployment(context.TODO(), ccm, 0)).To(Succeed())
-				Expect(waitForCCMFullyDown(context.TODO(), ccm, GetCCMRecoveryTimeout())).To(Succeed())
+				Expect(restart.stop(context.TODO(), ccm)).To(Succeed())
 				change()
-				Expect(scaleCCMDeployment(context.TODO(), ccm, 1)).To(Succeed())
-				Expect(waitForCCMFullyUp(context.TODO(), ccm, GetCCMRecoveryTimeout())).To(Succeed())
-				ccmToRestore = nil
+				Expect(restart.restore(context.TODO())).To(Succeed())
 			}
 			twenty, invalid := "20", "invalid"
 			changeWhileDown(func() {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 0), &twenty)
 			})
 			eventuallyNamespaceEvent(cs, ns.Name, "EgressConfigConflict", time.Minute)
-			consistentlyEgressIdleTimeout(natID, baseline)
+			consistentlyBlockedEgress(cs, ns.Name, identity, baseline)
 
 			changeWhileDown(func() {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 1), &invalid)
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 2), &twenty)
 			})
 			eventuallyNamespaceEvent(cs, ns.Name, "InvalidEgressConfig", time.Minute)
-			consistentlyEgressIdleTimeout(natID, baseline)
+			consistentlyBlockedEgress(cs, ns.Name, identity, baseline)
 
 			changeWhileDown(func() {
 				patchEgressIdleTimeout(cs, ns.Name, egressPodName(identity, 1), &twenty)
@@ -982,22 +997,45 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		Expect(err).NotTo(HaveOccurred())
 		utils.Logf("All %d dual-traffic pods ready", dualPods)
 
-		By("Waiting for Azure provisioning")
-		Eventually(func() error {
-			want, podCount, err := livePodIPsWithLabel(cs, ns.Name, egressLabel, egressName)
+		outbound, inbound := outboundServiceName(egressName), inboundServiceName(serviceUID)
+		checkAddresses := func(svc *v1.Service, wantPods int) error {
+			wantEgress, active, err := livePodIPsWithLabel(cs, ns.Name, egressLabel, egressName)
 			if err != nil {
 				return err
 			}
-			if podCount != dualPods {
-				return fmt.Errorf("egress %s: expected %d active pods, got %d", egressName, dualPods, podCount)
-			}
-			if err := egressRegisteredMatchErr(egressName, want); err != nil {
+			wantInbound, ready, err := livePodIPsForSelector(cs, ns.Name, svc.Spec.Selector, svc.Spec.IPFamilies)
+			if err != nil {
 				return err
 			}
-			if err := servicePodsReconciledErr(cs, ns.Name, serviceUID, dualPods); err != nil {
+			if active != wantPods || ready != wantPods {
+				return fmt.Errorf("dual-traffic pods: %d active for egress, %d Ready for inbound, want %d", active, ready, wantPods)
+			}
+			locations, err := queryServiceGatewayAddressLocations()
+			if err != nil {
 				return err
 			}
-			return nil
+			return dualTrafficAddressesMatchErr(locations.Value, outbound, inbound, wantEgress, wantInbound, wantPods < dualPods)
+		}
+		checkReconciled := func(wantPods int) error {
+			svc, err := cs.CoreV1().Services(ns.Name).Get(context.TODO(), serviceName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if svc.UID != createdService.UID {
+				return fmt.Errorf("service %s UID changed from %s to %s", serviceName, serviceUID, svc.UID)
+			}
+			if err := egressRegisteredErr(egressName, -1); err != nil {
+				return err
+			}
+			if err := serviceReconciledErr(serviceUID, -1); err != nil {
+				return err
+			}
+			return checkAddresses(svc, wantPods)
+		}
+
+		By("Waiting for Azure provisioning")
+		Eventually(func() error {
+			return checkReconciled(dualPods)
 		}, waitTime, 10*time.Second).Should(Succeed(),
 			"inbound service and egress service should both include all dual-traffic pods")
 
@@ -1009,11 +1047,11 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		foundInbound := false
 
 		for _, svc := range sgResponse.Value {
-			if svc.Properties.ServiceType == "Outbound" && svc.Name == outboundServiceName(egressName) {
+			if svc.Properties.ServiceType == "Outbound" && svc.Name == outbound {
 				foundOutbound = true
 				utils.Logf("Found outbound service (NAT Gateway): %s", egressName)
 			}
-			if svc.Properties.ServiceType == "Inbound" && svc.Name == inboundServiceName(serviceUID) {
+			if svc.Properties.ServiceType == "Inbound" && svc.Name == inbound {
 				foundInbound = true
 				utils.Logf("Found inbound service (LB): %s", serviceUID)
 			}
@@ -1023,71 +1061,7 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		Expect(foundInbound).To(BeTrue(), "Inbound LB service should exist")
 
 		By("Verifying each pod is registered in BOTH inbound and outbound services")
-		alResponse, err := queryServiceGatewayAddressLocations()
-		Expect(err).NotTo(HaveOccurred())
-
-		// Track which pod IPs are in each service
-		egressPodIPs := make(map[string]bool)
-		inboundPodIPs := make(map[string]bool)
-
-		for _, location := range alResponse.Value {
-			for _, addr := range location.Addresses {
-				for _, svcName := range addr.Services {
-					if svcName == outboundServiceName(egressName) {
-						egressPodIPs[addr.Address] = true
-					}
-					if svcName == inboundServiceName(serviceUID) {
-						inboundPodIPs[addr.Address] = true
-					}
-				}
-			}
-		}
-
-		utils.Logf("Pod IPs in outbound (NAT Gateway): %d", len(egressPodIPs))
-		utils.Logf("Pod IPs in inbound (LB): %d", len(inboundPodIPs))
-
-		// Counting registrations cannot distinguish a correct registration from a stale or foreign
-		// address: two wrong pod IPs satisfy a count of two just as well as the two right ones.
-		// The dual-traffic pods carry both labels. Egress uses every eligible family; inbound
-		// uses only the families served by the Service.
-		wantIPs, podCount, err := livePodIPsWithLabel(cs, ns.Name, egressLabel, egressName)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(podCount).To(Equal(dualPods))
-		wantInbound, inboundPodCount, err := livePodIPsForSelector(cs, ns.Name, createdService.Spec.Selector, createdService.Spec.IPFamilies)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(inboundPodCount).To(Equal(dualPods))
-		wantList := make([]string, 0, len(wantIPs))
-		for ip := range wantIPs {
-			wantList = append(wantList, ip)
-		}
-		wantInboundList := make([]string, 0, len(wantInbound))
-		for ip := range wantInbound {
-			wantInboundList = append(wantInboundList, ip)
-		}
-		egressList := make([]string, 0, len(egressPodIPs))
-		for ip := range egressPodIPs {
-			egressList = append(egressList, ip)
-		}
-		inboundList := make([]string, 0, len(inboundPodIPs))
-		for ip := range inboundPodIPs {
-			inboundList = append(inboundList, ip)
-		}
-		Expect(egressList).To(ConsistOf(wantList),
-			"the outbound service must register exactly the live dual-traffic pod IPs")
-		Expect(inboundList).To(ConsistOf(wantInboundList),
-			"the inbound service must register exactly the eligible addresses of its served families")
-
-		By("Verifying the SAME pod IPs are in both services")
-		dualRegisteredCount := 0
-		for ip := range egressPodIPs {
-			if inboundPodIPs[ip] {
-				dualRegisteredCount++
-				utils.Logf("Pod IP %s is registered in BOTH inbound and outbound services", ip)
-			}
-		}
-
-		Expect(dualRegisteredCount).To(Equal(len(wantInbound)),
-			"every inbound address of a dual-traffic pod must also be registered for egress")
+		Expect(checkAddresses(createdService, dualPods)).To(Succeed())
 
 		By("Deleting half of the dual-traffic pods")
 		podsToDelete := dualPods / 2
@@ -1099,101 +1073,12 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		By("Waiting for deletion to propagate")
 		expectedRemaining := dualPods - podsToDelete
 		Eventually(func() error {
-			wantEgress, podCount, err := livePodIPsWithLabel(cs, ns.Name, egressLabel, egressName)
-			if err != nil {
-				return err
-			}
-			wantInbound, inboundPodCount, err := livePodIPsForSelector(cs, ns.Name, createdService.Spec.Selector, createdService.Spec.IPFamilies)
-			if err != nil {
-				return err
-			}
-			if podCount != expectedRemaining || inboundPodCount != expectedRemaining {
-				return fmt.Errorf("remaining pods: outbound=%d inbound=%d, want %d", podCount, inboundPodCount, expectedRemaining)
-			}
-			alResponse, err := queryServiceGatewayAddressLocations()
-			if err != nil {
-				return fmt.Errorf("query Service Gateway address locations: %w", err)
-			}
-
-			remainingEgress := 0
-			remainingInbound := 0
-			remainingDual := 0
-			remainingEgressIPs := make(map[string]bool)
-			remainingInboundIPs := make(map[string]bool)
-
-			for _, location := range alResponse.Value {
-				for _, addr := range location.Addresses {
-					for _, svcName := range addr.Services {
-						if svcName == outboundServiceName(egressName) {
-							remainingEgress++
-							remainingEgressIPs[addr.Address] = true
-						}
-						if svcName == inboundServiceName(serviceUID) {
-							remainingInbound++
-							remainingInboundIPs[addr.Address] = true
-						}
-					}
-				}
-			}
-
-			for ip := range remainingEgressIPs {
-				if remainingInboundIPs[ip] {
-					remainingDual++
-				}
-			}
-
-			if remainingEgress != len(wantEgress) {
-				return fmt.Errorf("got %d outbound addresses after deletion, want %d", remainingEgress, len(wantEgress))
-			}
-			if remainingInbound != len(wantInbound) {
-				return fmt.Errorf("got %d inbound addresses after deletion, want %d", remainingInbound, len(wantInbound))
-			}
-			if remainingDual != len(wantInbound) {
-				return fmt.Errorf("got %d addresses in both services after deletion, want %d", remainingDual, len(wantInbound))
-			}
-			if err := registeredAddressesMatchErr(outboundServiceName(egressName), wantEgress); err != nil {
-				return err
-			}
-			return registeredAddressesMatchErr(inboundServiceName(serviceUID), wantInbound)
+			return checkAddresses(createdService, expectedRemaining)
 		}, waitTime, 10*time.Second).Should(Succeed(),
 			"remaining dual-traffic pods should stay registered in both services after deletion")
 
 		By("Verifying remaining pods are still in both services")
-		alResponse, err = queryServiceGatewayAddressLocations()
-		Expect(err).NotTo(HaveOccurred())
-
-		remainingEgress := 0
-		remainingInbound := 0
-		remainingDual := 0
-		remainingEgressIPs := make(map[string]bool)
-		remainingInboundIPs := make(map[string]bool)
-
-		for _, location := range alResponse.Value {
-			for _, addr := range location.Addresses {
-				for _, svcName := range addr.Services {
-					if svcName == outboundServiceName(egressName) {
-						remainingEgress++
-						remainingEgressIPs[addr.Address] = true
-					}
-					if svcName == inboundServiceName(serviceUID) {
-						remainingInbound++
-						remainingInboundIPs[addr.Address] = true
-					}
-				}
-			}
-		}
-
-		for ip := range remainingEgressIPs {
-			if remainingInboundIPs[ip] {
-				remainingDual++
-			}
-		}
-
-		utils.Logf("After deletion: %d pods in outbound, %d pods in inbound, %d in both", remainingEgress, remainingInbound, remainingDual)
-
-		Expect(egressPodsRegisteredErr(cs, ns.Name, egressName, expectedRemaining)).To(Succeed())
-		Expect(servicePodsReconciledErr(cs, ns.Name, serviceUID, expectedRemaining)).To(Succeed())
-		Expect(remainingDual).To(Equal(remainingInbound))
+		Expect(checkReconciled(expectedRemaining)).To(Succeed())
 
 		utils.Logf("\n✓ Dual inbound+outbound pod test passed: %d pods with both LB and NAT Gateway", dualPods)
 	})
@@ -1853,16 +1738,13 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		By("Stopping the cloud-controller-manager and deleting the pods while it is down")
 		ccmClient, err := NewCCMClusterClient()
 		Expect(err).NotTo(HaveOccurred())
-		ccmToRestore = ccmClient
-		Expect(scaleCCMDeployment(context.TODO(), ccmClient, 0)).To(Succeed())
-		Expect(waitForCCMFullyDown(context.TODO(), ccmClient, GetCCMRecoveryTimeout())).To(Succeed())
+		Expect(restart.stop(context.TODO(), ccmClient)).To(Succeed())
 		deleteEgressPods(cs, ns.Name, egressName)
 		Consistently(func() (int, error) { return livePodCount(cs, ns.Name, egressName) }, 30*time.Second, 5*time.Second).
 			Should(Equal(2), "the cleanup finalizer must hold the pods while the controller is down")
 
 		By("Starting the cloud-controller-manager: it must only unlink the BYO NAT Gateway and release the pods")
-		Expect(scaleCCMDeployment(context.TODO(), ccmClient, 1)).To(Succeed())
-		Expect(waitForCCMFullyUp(context.TODO(), ccmClient, GetCCMRecoveryTimeout())).To(Succeed())
+		Expect(restart.restore(context.TODO())).To(Succeed())
 		Eventually(func() (int, error) { return livePodCount(cs, ns.Name, egressName) }, 6*time.Minute, defaultPollInterval).Should(BeZero())
 		eventuallyBYOUnlinked(egressName, natGatewayID)
 		expectBYOResourcesExist(natGatewayID, addresses)
@@ -2023,6 +1905,160 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 	})
 })
 
+type outboundCCMRestart struct {
+	client   *CCMClusterClient
+	replicas int32
+}
+
+func (r *outboundCCMRestart) stop(ctx context.Context, client *CCMClusterClient) error {
+	deployment, err := client.ClientSet.AppsV1().Deployments(client.Namespace).Get(ctx, ccmDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("reading CCM replicas before shutdown: %w", err)
+	}
+	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas < 1 {
+		return errors.New("cannot restart CCM without a positive desired replica count")
+	}
+
+	// Save the target before scaling: a failed request may still have taken effect.
+	r.client, r.replicas = client, *deployment.Spec.Replicas
+	if err := scaleCCMDeployment(ctx, client, 0); err != nil {
+		return err
+	}
+	return waitForCCMFullyDown(ctx, client, GetCCMRecoveryTimeout())
+}
+
+func (r *outboundCCMRestart) restore(ctx context.Context) error {
+	if r.client == nil {
+		return nil
+	}
+	if err := scaleCCMDeployment(ctx, r.client, r.replicas); err != nil {
+		return err
+	}
+	deployments := r.client.ClientSet.AppsV1().Deployments(r.client.Namespace)
+	err := wait.PollUntilContextTimeout(ctx, CCMRecoveryPollInterval, GetCCMRecoveryTimeout(), true, func(ctx context.Context) (bool, error) {
+		deployment, err := deployments.Get(ctx, ccmDeploymentName, metav1.GetOptions{})
+		if err != nil {
+			utils.Logf("Error checking CCM recovery: %v", err)
+			return false, nil
+		}
+		return deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == r.replicas &&
+			deployment.Status.ObservedGeneration >= deployment.Generation && deployment.Status.ReadyReplicas == r.replicas, nil
+	})
+	if err != nil {
+		return fmt.Errorf("waiting for %d ready CCM replicas: %w", r.replicas, err)
+	}
+	*r = outboundCCMRestart{}
+	return nil
+}
+
+func TestOutboundCCMRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replicas    int32
+		failStop    bool
+		failRestore bool
+	}{
+		{name: "single replica", replicas: 1},
+		{name: "multiple replicas", replicas: 3},
+		{name: "lost scale-down response", replicas: 2, failStop: true},
+		{name: "cleanup retries failed restore", replicas: 3, failRestore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cs := fake.NewSimpleClientset()
+			ccm := &CCMClusterClient{ClientSet: cs, Namespace: "test"}
+			desired := tc.replicas
+			deployment := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Replicas: &desired}}
+			cs.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, deployment.DeepCopy(), nil
+			})
+			var writes []int32
+			cs.PrependReactor("update", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				g.Expect(a.GetSubresource()).To(Equal("scale"))
+				scale := a.(k8stesting.UpdateAction).GetObject().(*autoscalingv1.Scale)
+				g.Expect(scale.Name).To(Equal(ccmDeploymentName))
+				desired = scale.Spec.Replicas
+				writes = append(writes, desired)
+				deployment.Status.ReadyReplicas = desired
+				if (tc.failStop && len(writes) == 1) || (tc.failRestore && len(writes) == 2) {
+					return true, nil, errors.New("scale response lost")
+				}
+				return true, scale, nil
+			})
+
+			var restart outboundCCMRestart
+			g.Expect(restart.stop(t.Context(), ccm) != nil).To(Equal(tc.failStop))
+			g.Expect(desired).To(BeZero())
+			if !tc.failStop {
+				g.Expect(restart.restore(t.Context()) != nil).To(Equal(tc.failRestore))
+			}
+			g.Expect(restart.restore(t.Context())).To(Succeed(), "AfterEach must restore only unfinished restarts")
+			want := []int32{0, tc.replicas}
+			if tc.failRestore {
+				want = append(want, tc.replicas)
+			}
+			g.Expect(writes).To(Equal(want))
+		})
+	}
+}
+
+func TestOutboundCCMRestartRequiresOriginalScale(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		replicas *int32
+		readErr  error
+	}{
+		{name: "read failed", readErr: errors.New("API unavailable")},
+		{name: "missing replica count"},
+		{name: "already stopped", replicas: new(int32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cs := fake.NewSimpleClientset()
+			cs.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Replicas: tc.replicas}}, tc.readErr
+			})
+			var restart outboundCCMRestart
+			g.Expect(restart.stop(t.Context(), &CCMClusterClient{ClientSet: cs, Namespace: "test"})).To(HaveOccurred())
+			g.Expect(restart.restore(t.Context())).To(Succeed())
+			g.Expect(cs.Actions()).To(HaveLen(1), "only the initial deployment read is allowed")
+		})
+	}
+}
+
+func TestOutboundCCMRestoreRequiresCurrentReadyReplicas(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		desired, ready int32
+		observed       int64
+	}{
+		{"one ready pod", 3, 1, 2},
+		{"stale status", 3, 3, 1},
+		{"wrong scale", 1, 3, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cs := fake.NewSimpleClientset()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cs.PrependReactor("update", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				return true, a.(k8stesting.UpdateAction).GetObject(), nil
+			})
+			cs.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+				cancel() // Only allow the first readiness check.
+				return true, &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Generation: 2},
+					Spec:       appsv1.DeploymentSpec{Replicas: &tc.desired},
+					Status:     appsv1.DeploymentStatus{ObservedGeneration: tc.observed, ReadyReplicas: tc.ready},
+				}, nil
+			})
+			restart := outboundCCMRestart{client: &CCMClusterClient{ClientSet: cs, Namespace: "test"}, replicas: 3}
+			g.Expect(restart.restore(ctx)).To(MatchError(context.Canceled))
+			g.Expect(restart.client).NotTo(BeNil(), "AfterEach still needs to recover CCM")
+		})
+	}
+}
+
 // livePodIPsWithLabel returns the address set the pods carrying labelKey=labelValue should have
 // registered. Egress specs compare against this set rather than a count: after a partial deletion
 // only the set can distinguish the surviving pods from the deleted ones.
@@ -2045,6 +2081,138 @@ func livePodIPsWithLabel(cs clientset.Interface, namespace, labelKey, labelValue
 		err = fmt.Errorf("no eligible egress addresses for %d active pods in namespace %s", len(ready), namespace)
 	}
 	return addresses, len(ready), err
+}
+
+func dualTrafficAddressesMatchErr(locations []ServiceGatewayAddressLocation, outbound, inbound string, wantEgress, wantInbound map[string]struct{}, afterDeletion bool) error {
+	egressIPs, err := registeredAddressesIn(locations, outbound)
+	if err != nil {
+		return err
+	}
+	if err := registeredAddressSetsMatchErr(outbound, egressIPs, wantEgress); err != nil {
+		return err
+	}
+	inboundIPs, err := registeredAddressesIn(locations, inbound)
+	if err != nil {
+		return err
+	}
+	if err := registeredAddressSetsMatchErr(inbound, inboundIPs, wantInbound); err != nil {
+		return err
+	}
+	// Inbound serves only the Service's IP families; egress can include both.
+	for ip := range inboundIPs {
+		if _, ok := egressIPs[ip]; !ok {
+			return fmt.Errorf("inbound address %s for %s is not registered for egress on %s", ip, inbound, outbound)
+		}
+	}
+	if afterDeletion {
+		return dualTrafficLocationsUniqueErr(locations, outbound, inbound)
+	}
+	return nil
+}
+
+func dualTrafficLocationsUniqueErr(locations []ServiceGatewayAddressLocation, outbound, inbound string) error {
+	type registration struct{ service, ip string }
+	nodes := make(map[registration]string)
+	for _, location := range locations {
+		if strings.EqualFold(location.AddressUpdateAction, "Delete") {
+			continue
+		}
+		for _, addr := range location.Addresses {
+			for _, service := range addr.Services {
+				if service != outbound && service != inbound {
+					continue
+				}
+				key := registration{service, net.ParseIP(addr.Address).String()}
+				if previous, ok := nodes[key]; ok && !ipEqual(previous, location.AddressLocation) {
+					return fmt.Errorf("address %s for %s is still registered at both %s and %s", key.ip, service, previous, location.AddressLocation)
+				}
+				nodes[key] = location.AddressLocation
+			}
+		}
+	}
+	return nil
+}
+
+func TestDualTrafficAddressesMatchErr(t *testing.T) {
+	const outbound, inbound = "dual-natgw", "web-lb"
+	v4 := map[string]struct{}{"10.1.0.1": {}}
+	v6 := map[string]struct{}{"fd00:1::1": {}}
+	both := map[string]struct{}{"10.1.0.1": {}, "fd00:1::1": {}}
+	for _, tc := range []struct {
+		name                    string
+		egressV6, inboundV6     string
+		wantEgress, wantInbound map[string]struct{}
+		wantErr                 string
+	}{
+		{"IPv4 only", "", "", v4, v4, ""},
+		{"IPv4 service on dual-stack pods", "FD00:1::1", "", both, v4, ""},
+		{"equivalent IPv6 in both services", "FD00:1::1", "fd00:0001:0:0:0:0:0:1", both, v6, ""},
+		{"stale survivor", "fd00:1::2", "", both, v4, "missing [fd00:1::1]"},
+		{"missing inbound", "fd00:1::1", "", both, both, "missing [fd00:1::1]"},
+		{"invalid inbound", "fd00:1::1", "fd00:::1", both, both, "invalid IP address"},
+		{"disjoint sets", "", "fd00:1::1", v4, v6, "not registered for egress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			services := []string{outbound}
+			if _, ok := tc.wantInbound["10.1.0.1"]; ok {
+				services = append(services, inbound)
+			}
+			locations := []ServiceGatewayAddressLocation{
+				{AddressLocation: "10.0.0.1", Addresses: []Address{{Address: "10.1.0.1", Services: services}}},
+				{AddressLocation: "10.0.0.2", Addresses: []Address{{Address: "10.1.0.1", Services: services}}},
+				{AddressUpdateAction: "Delete", Addresses: []Address{{Address: "10.1.0.9", Services: []string{outbound, inbound}}}},
+			}
+			for service, ip := range map[string]string{outbound: tc.egressV6, inbound: tc.inboundV6} {
+				if ip != "" {
+					locations = append(locations, ServiceGatewayAddressLocation{
+						AddressLocation: "fd00::1", Addresses: []Address{{Address: ip, Services: []string{service}}},
+					})
+				}
+			}
+			err := dualTrafficAddressesMatchErr(locations, outbound, inbound, tc.wantEgress, tc.wantInbound, false)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDualTrafficAddressesAfterDeletion(t *testing.T) {
+	const outbound, inbound = "dual-natgw", "web-lb"
+	want := map[string]struct{}{"10.1.0.1": {}, "fd00:1::1": {}}
+	for _, tc := range []struct {
+		name, node, ip, service, action string
+		wantErr                         bool
+	}{
+		{"outbound on two nodes", "10.0.0.2", "10.1.0.1", outbound, "", true},
+		{"inbound on two nodes", "10.0.0.2", "10.1.0.1", inbound, "", true},
+		{"IPv6 on two nodes", "fd00::2", "FD00:1::01", outbound, "", true},
+		{"same node", "10.0.0.1", "10.1.0.1", inbound, "", false},
+		{"equivalent IPv6 node", "FD00:0:0:0:0:0:0:1", "fd00:1::1", outbound, "", false},
+		{"deleted location", "10.0.0.2", "10.1.0.1", inbound, "Delete", false},
+		{"unrelated service on two nodes", "10.0.0.2", "10.1.0.1", "other-lb", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			services := []string{outbound, inbound, "other-lb"}
+			locations := []ServiceGatewayAddressLocation{
+				{AddressLocation: "10.0.0.1", Addresses: []Address{{Address: "10.1.0.1", Services: services}}},
+				{AddressLocation: "fd00::1", Addresses: []Address{{Address: "fd00:1::1", Services: services}}},
+				{AddressLocation: tc.node, AddressUpdateAction: tc.action, Addresses: []Address{{Address: tc.ip, Services: []string{tc.service}}}},
+			}
+			err := dualTrafficAddressesMatchErr(locations, outbound, inbound, want, want, true)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), tc.service) || !strings.Contains(err.Error(), tc.node) {
+					t.Fatalf("got %v, want duplicate registration for %s on %s", err, tc.service, tc.node)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 // byoResourceAPIVersion supports StandardV2 NAT Gateways and Public IPs.
@@ -2171,9 +2339,72 @@ func readEgressIdleGateway(id string) (egressIdleGatewayState, error) {
 		minutes := int32(4)
 		state.Idle = &minutes
 	}
-	slices.Sort(state.IPv4)
-	slices.Sort(state.IPv6)
+	state.ID = id
+	state.Link = strings.ToLower(state.Link)
+	state.IPv4 = canonicalEgressPublicIPIDs(state.IPv4)
+	state.IPv6 = canonicalEgressPublicIPIDs(state.IPv6)
 	return state, nil
+}
+
+func canonicalEgressPublicIPIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	for i, id := range ids {
+		ids[i] = strings.ToLower(id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func TestReadEgressIdleGateway(t *testing.T) {
+	const network = "/subscriptions/test/resourceGroups/rg/providers/Microsoft.Network/"
+	const natID = network + "natGateways/payments"
+	const pip = network + "publicIPAddresses/payments"
+	directory := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s' \"$NAT_JSON\"\n"
+	// #nosec G306 -- owner-only executable Azure CLI fixture.
+	NewWithT(t).Expect(os.WriteFile(filepath.Join(directory, "az"), []byte(script), 0o700)).To(Succeed())
+	t.Setenv("PATH", directory)
+
+	for _, tc := range []struct {
+		name          string
+		before, after []string
+	}{
+		{"single stack", nil, []string{}},
+		{"dual stack", []string{pip + "-v6"}, []string{strings.ToUpper(pip + "-v6")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			read := func(reply egressIdleGatewayState) egressIdleGatewayState {
+				t.Helper()
+				data, err := json.Marshal(reply)
+				g.Expect(err).NotTo(HaveOccurred())
+				t.Setenv("NAT_JSON", string(data))
+				state, err := readEgressIdleGateway(natID)
+				g.Expect(err).NotTo(HaveOccurred())
+				return state
+			}
+			reply := egressIdleGatewayState{
+				ID: natID, ETag: "AbC", State: "Succeeded", Link: network + "serviceGateways/sgw",
+				IPv4: []string{pip, pip + "-b"}, IPv6: tc.before,
+			}
+			baseline := read(reply)
+			reply.ID = strings.ToUpper(natID)
+			reply.Link = strings.ToUpper(reply.Link)
+			reply.IPv4 = []string{strings.ToUpper(pip + "-b"), pip}
+			reply.IPv6 = tc.after
+			g.Expect(read(reply)).To(Equal(baseline))
+			_, err := readEgressIdleGateway(natID + "-other")
+			g.Expect(err).To(HaveOccurred())
+
+			reply.ETag = "abc"
+			g.Expect(read(reply)).NotTo(Equal(baseline))
+			reply.ETag = baseline.ETag
+			reply.IPv4 = append(reply.IPv4, pip)
+			g.Expect(read(reply)).NotTo(Equal(baseline))
+		})
+	}
 }
 
 func eventuallyEgressIdleTimeout(id string, wanted int32) egressIdleGatewayState {
@@ -2192,6 +2423,48 @@ func eventuallyEgressIdleTimeout(id string, wanted int32) egressIdleGatewayState
 	return state
 }
 
+func managedEgressAttachmentsErr(state egressIdleGatewayState, pipID string, wantIPv6 bool) error {
+	wantV4 := []string{pipID}
+	var wantV6 []string
+	if wantIPv6 {
+		wantV6 = []string{pipID + "-v6"}
+	}
+	if !slices.EqualFunc(state.IPv4, wantV4, strings.EqualFold) || !slices.EqualFunc(state.IPv6, wantV6, strings.EqualFold) {
+		return fmt.Errorf("NAT Gateway %s has public IPs IPv4 %v, IPv6 %v; want IPv4 %v, IPv6 %v",
+			state.ID, state.IPv4, state.IPv6, wantV4, wantV6)
+	}
+	return nil
+}
+
+func TestManagedEgressAttachments(t *testing.T) {
+	const v4 = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/payments-natgw-pip"
+	const v6 = v4 + "-v6"
+	for _, tc := range []struct {
+		name       string
+		wantIPv6   bool
+		ipv4, ipv6 []string
+		wantErr    bool
+	}{
+		{"IPv4 only", false, []string{v4}, nil, false},
+		{"dual stack with ARM casing", true, []string{strings.ToUpper(v4)}, []string{strings.ToUpper(v6)}, false},
+		{"missing IPv4", true, nil, []string{v6}, true},
+		{"missing IPv6", true, []string{v4}, nil, true},
+		{"unexpected IPv6", false, []string{v4}, []string{v6}, true},
+		{"duplicate IPv4", false, []string{v4, v4}, nil, true},
+		{"duplicate IPv6", true, []string{v4}, []string{v6, v6}, true},
+		{"swapped families", true, []string{v6}, []string{v4}, true},
+		{"wrong subscription", false, []string{strings.Replace(v4, "/sub/", "/other/", 1)}, nil, true},
+		{"wrong resource group", true, []string{v4}, []string{strings.Replace(v6, "/rg/", "/other/", 1)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := egressIdleGatewayState{IPv4: tc.ipv4, IPv6: tc.ipv6}
+			if err := managedEgressAttachmentsErr(state, v4, tc.wantIPv6); (err != nil) != tc.wantErr {
+				t.Fatalf("error=%v, want error=%t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func expectEgressIdleAddressesUnchanged(before, after egressIdleGatewayState) {
 	Expect(after.ID).To(Equal(before.ID))
 	Expect(after.IPv4).To(Equal(before.IPv4))
@@ -2199,10 +2472,152 @@ func expectEgressIdleAddressesUnchanged(before, after egressIdleGatewayState) {
 	Expect(after.Link).To(Equal(before.Link))
 }
 
-func consistentlyEgressIdleTimeout(id string, before egressIdleGatewayState) {
+func rolloutVoterIPs(pods []v1.Pod, identity string, uids []types.UID, votes []string) (map[string]struct{}, error) {
+	if len(pods) != len(votes) || len(uids) != len(votes) {
+		return nil, fmt.Errorf("egress %s has %d pods and %d original UIDs, want %d voters", identity, len(pods), len(uids), len(votes))
+	}
+	byName := make(map[string]*v1.Pod, len(pods))
+	for i := range pods {
+		byName[pods[i].Name] = &pods[i]
+	}
+	ips := make(map[string]struct{})
+	for i, vote := range votes {
+		name := egressPodName(identity, i)
+		pod := byName[name]
+		if pod == nil || pod.UID == "" || pod.UID != uids[i] {
+			return nil, fmt.Errorf("missing or replaced voter %s, want UID %s", name, uids[i])
+		}
+		if pod.DeletionTimestamp != nil || (pod.Status.Phase != v1.PodRunning && pod.Status.Phase != v1.PodPending) {
+			return nil, fmt.Errorf("voter %s is not active: phase=%s deletionTimestamp=%v", name, pod.Status.Phase, pod.DeletionTimestamp)
+		}
+		if got := pod.Annotations[egressIdleTimeoutAnnotation]; got != vote {
+			return nil, fmt.Errorf("voter %s has idle timeout %q, want %q", name, got, vote)
+		}
+		addresses, err := egressPodIPSet([]v1.Pod{*pod})
+		if err != nil {
+			return nil, err
+		}
+		if len(addresses) == 0 {
+			return nil, fmt.Errorf("voter %s has no eligible egress address", name)
+		}
+		maps.Copy(ips, addresses)
+	}
+	return ips, nil
+}
+
+func TestRolloutVoterIPs(t *testing.T) {
+	const identity = "payments"
+	uids := []types.UID{"a", "b", "c"}
+	votes := []string{"20", "20", "12"}
+	for _, tc := range []struct {
+		name string
+		edit func(*v1.Pod)
+	}{
+		{"eligible majority", nil},
+		{"failed voter", func(p *v1.Pod) { p.Status.Phase = v1.PodFailed }},
+		{"terminating voter", func(p *v1.Pod) { now := metav1.Now(); p.DeletionTimestamp = &now }},
+		{"replacement", func(p *v1.Pod) { p.UID = "replacement" }},
+		{"wrong vote", func(p *v1.Pod) { p.Annotations[egressIdleTimeoutAnnotation] = "12" }},
+		{"no matching host family", func(p *v1.Pod) { p.Status.HostIP = "fd00::1" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := make([]v1.Pod, len(uids))
+			for i, uid := range uids {
+				pods[i] = v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: egressPodName(identity, i), UID: uid,
+						Annotations: map[string]string{egressIdleTimeoutAnnotation: votes[i]}},
+					Status: v1.PodStatus{Phase: v1.PodRunning, HostIP: "10.0.0.1", PodIP: fmt.Sprintf("10.1.0.%d", i+1)},
+				}
+			}
+			pods[0].Status.HostIPs = []v1.HostIP{{IP: "10.0.0.1"}, {IP: "fd00::1"}}
+			pods[0].Status.PodIPs = []v1.PodIP{{IP: "10.1.0.1"}, {IP: "fd00:1::1"}}
+			if tc.edit != nil {
+				tc.edit(&pods[1])
+			}
+			slices.Reverse(pods)
+			got, err := rolloutVoterIPs(pods, identity, uids, votes)
+			if tc.edit != nil {
+				if err == nil {
+					t.Fatal("accepted a rollout without the expected voters")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]struct{}{"10.1.0.1": {}, "10.1.0.2": {}, "10.1.0.3": {}, "fd00:1::1": {}}
+			if !maps.Equal(got, want) {
+				t.Fatalf("got addresses %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func readRegisteredEgressGateway(cs clientset.Interface, namespace, identity, natID string) (egressIdleGatewayState, error) {
+	state, err := readEgressIdleGateway(natID)
+	if err != nil {
+		return state, err
+	}
+	return state, outboundServiceUsesNATGatewayErr(cs, namespace, identity, natID)
+}
+
+func consistentlyBlockedEgress(cs clientset.Interface, namespace, identity string, before egressIdleGatewayState) {
 	Consistently(func() (egressIdleGatewayState, error) {
-		return readEgressIdleGateway(id)
-	}, 30*time.Second, defaultPollInterval).Should(Equal(before), "the NAT Gateway and ETag must not change without unanimous valid votes")
+		return readRegisteredEgressGateway(cs, namespace, identity, before.ID)
+	}, 30*time.Second, defaultPollInterval).Should(Equal(before), "blocked votes must preserve pod registrations, the NAT Gateway and its ETag for %s", identity)
+}
+
+func TestReadRegisteredEgressGateway(t *testing.T) {
+	oldSub, oldGroup, oldGateway, oldVersion := subscriptionID, resourceGroupName, serviceGatewayName, apiVersion
+	subscriptionID, resourceGroupName, serviceGatewayName, apiVersion = "test", "rg", "sgw", "2025-01-01"
+	t.Cleanup(func() {
+		subscriptionID, resourceGroupName, serviceGatewayName, apiVersion = oldSub, oldGroup, oldGateway, oldVersion
+	})
+	natID := byoNATGatewayARMID("customer", "payments")
+	cs := fake.NewSimpleClientset(&v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "test", Name: "member", Labels: map[string]string{egressLabel: "payments"},
+			Annotations: map[string]string{egressIdleTimeoutAnnotation: "121"},
+		},
+		Status: v1.PodStatus{
+			Phase: v1.PodRunning, HostIP: "10.0.0.1", HostIPs: []v1.HostIP{{IP: "10.0.0.1"}, {IP: "fd00::1"}},
+			PodIPs: []v1.PodIP{{IP: "10.1.0.1"}, {IP: "fd00:1::1"}},
+		},
+	})
+	for _, tc := range []struct {
+		name, binding, ipv6, wantErr string
+	}{
+		{"registered", natID, "FD00:1::1", ""},
+		{"missing IPv6", natID, "", "missing [fd00:1::1]"},
+		{"wrong binding", natID + "-other", "fd00:1::1", "uses NAT Gateway"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			v6 := ""
+			if tc.ipv6 != "" {
+				v6 = fmt.Sprintf(`,{"addressLocation":"fd00::1","addresses":[{"address":%q,"services":["payments-natgw"]}]}`, tc.ipv6)
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+    *"/services?"*) echo '{"value":[{"name":"payments-natgw","properties":{"serviceType":"Outbound","publicNatGatewayId":%q}}]}' ;;
+    *"/addressLocations?"*) echo '{"value":[{"addressLocation":"10.0.0.1","addresses":[{"address":"10.1.0.1","services":["payments-natgw"]}]}%s]}' ;;
+    *"/natGateways/payments?"*) echo '{"ID":%q,"ETag":"unchanged","State":"Succeeded","Idle":20}' ;;
+    *) exit 9 ;;
+esac
+`, tc.binding, v6, natID)
+			directory := t.TempDir()
+			// #nosec G306 -- owner-only executable Azure CLI fixture.
+			g.Expect(os.WriteFile(filepath.Join(directory, "az"), []byte(script), 0o700)).To(Succeed())
+			t.Setenv("PATH", directory)
+			state, err := readRegisteredEgressGateway(cs, "test", "payments", natID)
+			g.Expect(state.ETag).To(Equal("unchanged"))
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
 }
 
 func patchEgressIdleTimeout(cs clientset.Interface, namespace, name string, value *string) {
@@ -2372,7 +2787,8 @@ func createBYOEgressPodsFrom(cs clientset.Interface, namespace, egressName, reso
 	createEgressPodsWith(cs, namespace, egressName, first, count, map[string]string{byoNATGatewayResourceGroupAnnotation: resourceGroup})
 }
 
-func createEgressPodsWith(cs clientset.Interface, namespace, egressName string, first, count int, annotations map[string]string) {
+func createEgressPodsWith(cs clientset.Interface, namespace, egressName string, first, count int, annotations map[string]string) []types.UID {
+	uids := make([]types.UID, 0, count)
 	for i := first; i < first+count; i++ {
 		pod := &v1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: egressPodName(egressName, i), Namespace: namespace, Labels: map[string]string{egressLabel: egressName},
@@ -2381,9 +2797,11 @@ func createEgressPodsWith(cs clientset.Interface, namespace, egressName string, 
 				Name: "test-app", Image: utils.AgnhostImage, ImagePullPolicy: v1.PullIfNotPresent, Args: []string{"netexec", "--http-port=8080"},
 			}}},
 		}
-		_, err := cs.CoreV1().Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
+		created, err := cs.CoreV1().Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
+		uids = append(uids, created.UID)
 	}
+	return uids
 }
 
 func outboundServiceUsesNATGatewayErr(cs clientset.Interface, namespace, egressName, natGatewayID string) error {
@@ -2394,6 +2812,10 @@ func outboundServiceUsesNATGatewayErr(cs clientset.Interface, namespace, egressN
 	if podCount == 0 {
 		return fmt.Errorf("egress %s has no active pods", egressName)
 	}
+	return registeredEgressAddressesErr(egressName, natGatewayID, want)
+}
+
+func registeredEgressAddressesErr(egressName, natGatewayID string, want map[string]struct{}) error {
 	sgResponse, err := queryServiceGatewayServices()
 	if err != nil {
 		return err

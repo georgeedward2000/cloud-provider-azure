@@ -1046,7 +1046,7 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 
 func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 	serviceName := outboundServiceName("idle-wire")
-	for _, mode := range []string{"success", "missing-etag", "stale-etag", "applied-but-response-failed", "owner-deleted"} {
+	for _, mode := range []string{"success", "missing-etag", "stale-etag", "applied-but-response-failed", "failed-provisioning", "owner-deleted"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := testConfig()
 			id := fmt.Sprintf(consts.NatGatewayIDTemplate, cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, serviceName)
@@ -1089,6 +1089,7 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 					assert.NoError(t, readErr)
 					var written armnetwork.NatGateway
 					assert.NoError(t, json.Unmarshal(data, &written))
+					assert.Nil(t, written.Properties.ProvisioningState, "provisioning state is read-only")
 					if puts == 1 && mode == "stale-etag" {
 						live.Etag = ptr.To(`W/"owner-changed"`)
 						live.Tags["owner"] = ptr.To("preserve-new-value")
@@ -1117,6 +1118,11 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 						live = &written
 						live.Etag = ptr.To(`W/"updated"`)
 						live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+						if mode == "failed-provisioning" && puts == 1 {
+							// The requested value is visible, but the operation failed.
+							live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+							live.Etag = ptr.To(`W/"failed"`)
+						}
 						var marshalErr error
 						body, marshalErr = json.Marshal(live)
 						assert.NoError(t, marshalErr)
@@ -1143,10 +1149,15 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 			sgw := mock_servicegatewayclient.NewMockInterface(ctrl)
 			factory.EXPECT().GetNatGatewayClient().Return(client).AnyTimes()
 			factory.EXPECT().GetServiceGatewayClient().Return(sgw).AnyTimes()
-			sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).AnyTimes()
+			sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				Return([]*armnetwork.ServiceGatewayService{egressRegistration(serviceName, id)}, nil).AnyTimes()
 			dt := newTestDiffTracker()
 			dt.config, dt.networkClientFactory = cfg, factory
-			changed, err := dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
+			dt.egressPodInformer = newEgressIdleTestInformer(t, egressIdleTestPod("member", "idle-wire", "12"))
+			seedEgressIdleTestVotes(t, dt)
+			dt.NRPResources.NATGateways.Insert(serviceName)
+			dt.queueEgressConfig(serviceName)
+			changed, _, err := dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
 			if mode == "missing-etag" {
 				assert.ErrorContains(t, err, fmt.Sprintf("managed NAT Gateway %q was read without a usable ETag", serviceName))
 				assert.False(t, changed)
@@ -1161,16 +1172,14 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 				assert.False(t, changed)
 			}
 			assert.Equal(t, 1, puts, "the SDK must not hide an ambiguous write behind an automatic retry")
-			if mode == "stale-etag" || mode == "applied-but-response-failed" {
-				changed, err = dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
+			if mode == "stale-etag" || mode == "applied-but-response-failed" || mode == "failed-provisioning" {
+				changed, _, err = dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
 				assert.NoError(t, err)
-				assert.Equal(t, mode == "stale-etag", changed)
+				wantRetryWrite := mode != "applied-but-response-failed"
+				assert.Equal(t, wantRetryWrite, changed)
 				assert.Equal(t, 2, gets, "the controller must read the actual state before retrying")
-				wantPuts := 1
-				if mode == "stale-etag" {
-					wantPuts++
-				}
-				assert.Equal(t, wantPuts, puts)
+				assert.Equal(t, 1+wantedCalls(wantRetryWrite), puts)
+				assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *live.Properties.ProvisioningState)
 			}
 			if mode == "owner-deleted" {
 				assert.Nil(t, live)

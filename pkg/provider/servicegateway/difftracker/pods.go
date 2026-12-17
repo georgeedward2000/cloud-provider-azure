@@ -77,6 +77,17 @@ func podFromDeleteObj(obj interface{}) (*v1.Pod, bool) {
 	}
 }
 
+const egressGatewayIndex = "egressGateway"
+
+func egressGatewayIndexFunc(obj any) ([]string, error) {
+	pod, _ := obj.(*v1.Pod)
+	name := podEgressGatewayName(pod)
+	if name == "" {
+		return nil, nil
+	}
+	return []string{name}, nil
+}
+
 func (dt *DiffTracker) SetUpPodInformer(stopCh <-chan struct{}) error {
 	klog.V(2).Infof("setUpPodInformerForEgress: Setting up pod informer with label selector: %s", consts.PodLabelServiceEgressGateway)
 
@@ -101,6 +112,9 @@ func (dt *DiffTracker) SetUpPodInformer(stopCh <-chan struct{}) error {
 	)
 
 	podInformer := podInformerFactory.Core().V1().Pods().Informer()
+	if err := podInformer.AddIndexers(cache.Indexers{egressGatewayIndex: egressGatewayIndexFunc}); err != nil {
+		return fmt.Errorf("setUpPodInformerForEgress: index pods by egress gateway: %w", err)
+	}
 	registration, err := podInformer.AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {

@@ -1341,6 +1341,16 @@ func TestServiceUpdaterUpdateInboundService_PortRemovalDropsOnlyThatRule(t *test
 	}
 }
 
+func egressRegistration(name, natGatewayID string) *armnetwork.ServiceGatewayService {
+	return &armnetwork.ServiceGatewayService{
+		Name: ptr.To(name),
+		Properties: &armnetwork.ServiceGatewayServicePropertiesFormat{
+			ServiceType:        ptr.To(armnetwork.ServiceTypeOutbound),
+			PublicNatGatewayID: ptr.To(natGatewayID),
+		},
+	}
+}
+
 func TestEgressConfigReconcilesAfterRevival(t *testing.T) {
 	serviceName := outboundServiceName("payments")
 	for _, test := range []struct {
@@ -1399,10 +1409,12 @@ func TestEgressConfigReconcilesAfterRevival(t *testing.T) {
 					gateway.Properties = &properties
 					return &gateway, nil
 				}).AnyTimes()
-			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).AnyTimes()
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				Return([]*armnetwork.ServiceGatewayService{egressRegistration(serviceName, *model.ID)}, nil).AnyTimes()
 			m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).
 				DoAndReturn(func(_ context.Context, _, _ string, desired armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
 					live = &desired
+					live.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
 					return live, nil
 				}).AnyTimes()
 			updater := newTestServiceUpdater(dt)
@@ -1444,6 +1456,93 @@ func TestEgressConfigReconcilesAfterRevival(t *testing.T) {
 			assert.Equal(t, int32(20), *live.Properties.IdleTimeoutInMinutes, "revival must reconcile without another Pod event or resync")
 			assert.Equal(t, StateCreated, dt.pendingServiceOps[serviceName].State)
 			assert.False(t, dt.pendingServiceOps[serviceName].EgressConfigDirty)
+		})
+	}
+}
+
+func TestEgressConfigSkipsRetiringGateway(t *testing.T) {
+	name := outboundServiceName("payments")
+	for _, tc := range []struct {
+		name    string
+		state   ResourceState
+		queued  bool
+		current int32
+	}{
+		{name: "before admission", state: StateDeletionPending, queued: true},
+		{name: "buffered BYO replacement", state: StateDeletionInProgress, queued: true},
+		{name: "deletion pending during read", state: StateDeletionPending, current: 4},
+		{name: "buffered replacement with same vote during read", state: StateDeletionInProgress, current: 4},
+		{name: "retiring gateway already matches", state: StateDeletionInProgress, current: 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newOutboundDiffTracker(name, m, nil)
+			op := dt.pendingServiceOps[name]
+			op.State = StateCreated
+			old := egressIdleTestPod("old", "payments", "12")
+			informer := newEgressIdleTestInformer(t, old)
+			dt.egressPodInformer = informer
+			seedEgressIdleTestVotes(t, dt)
+			dt.AddPodWithUID(name, "test/old", string(old.UID), old.Status.HostIP, old.Status.PodIP)
+			dt.NRPResources.Locations[old.Status.HostIP] = NRPLocation{Addresses: map[string]NRPAddress{
+				old.Status.PodIP: {Services: newIgnoreCaseSetFromSlice([]string{name})},
+			}}
+			recorder := record.NewFakeRecorder(4)
+			dt.SetEventRecorder(recorder)
+			dt.queueEgressConfig(name)
+			replace := func() {
+				assert.Equal(t, StateUpdateInProgress, op.InFlightState)
+				assert.NoError(t, informer.GetStore().Delete(old))
+				dt.observeEgressConfigPod(old, false)
+				dt.DeletePod(name, old.Status.HostIP, []string{old.Status.PodIP}, old.Namespace, old.Name, string(old.UID))
+				assert.Equal(t, StateDeletionPending, op.State)
+				if tc.state == StateDeletionInProgress {
+					dt.mu.Lock()
+					delete(dt.NRPResources.Locations, old.Status.HostIP)
+					dt.acknowledgePodLocationSyncLocked()
+					dt.mu.Unlock()
+					dt.CheckPendingServiceDeletions()
+				}
+				next := egressIdleTestPod("next", "payments", "12")
+				next.Status.PodIP, next.Status.PodIPs = "10.0.0.3", []v1.PodIP{{IP: "10.0.0.3"}}
+				if tc.queued {
+					next.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup] = "customer"
+					next.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = "20"
+				}
+				assert.NoError(t, informer.GetStore().Add(next))
+				dt.observeEgressConfigPod(next, false)
+				if tc.state == StateDeletionInProgress {
+					dt.AddPodWithUID(name, "test/next", string(next.UID), next.Status.HostIP, next.Status.PodIP)
+					assert.Len(t, dt.pendingPods[name], 1)
+				}
+				assert.Equal(t, tc.state, op.State)
+			}
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			if tc.queued {
+				updater.semaphore = make(chan struct{}, 1)
+				updater.semaphore <- struct{}{}
+				updater.processBatch()
+				replace()
+				<-updater.semaphore
+			} else {
+				_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+				gateway.Etag = ptr.To(`W/"original"`)
+				gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+				gateway.Properties.IdleTimeoutInMinutes = ptr.To(tc.current)
+				m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil)
+				m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+					DoAndReturn(func(context.Context, string, string) ([]*armnetwork.ServiceGatewayService, error) {
+						replace()
+						return []*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil
+					})
+				updater.processBatch()
+			}
+			updater.wg.Wait()
+			assert.Empty(t, recorder.Events)
+			assert.Equal(t, tc.state, op.State)
+			assert.Zero(t, op.RetryCount)
+			assert.False(t, op.EgressConfigDirty)
 		})
 	}
 }
@@ -1554,14 +1653,32 @@ func TestEgressConfigWaitsForCurrentInformerVotes(t *testing.T) {
 }
 
 func TestEgressConfigIsScheduledAfterSuccessfulCreation(t *testing.T) {
+	t.Run("new identity", func(t *testing.T) { testEgressConfigAfterCreation(t, false) })
+	t.Run("buffered during orphan cleanup", func(t *testing.T) { testEgressConfigAfterCreation(t, true) })
+}
+
+func testEgressConfigAfterCreation(t *testing.T, orphanCleanup bool) {
 	serviceName := outboundServiceName("payments")
 	ctrl := gomock.NewController(t)
 	m := newOutboundMocks(ctrl)
-	dt := newOutboundDiffTracker(serviceName, m, nil)
+	dt := newTestDiffTracker()
+	dt.config, dt.networkClientFactory = testConfig(), m.factory
+	if orphanCleanup {
+		dt.DeleteService(serviceName, false, true)
+	}
 	pod := egressIdleTestPod("member", "payments", "12")
 	dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
 	seedEgressIdleTestVotes(t, dt)
+	dt.AddPodWithUID(serviceName, "test/member", string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
 	op := dt.pendingServiceOps[serviceName]
+	if orphanCleanup {
+		dt.OnServiceCreationComplete(serviceName, false, errors.New("transient delete failure"))
+		assert.True(t, op.IsOrphan, "a failed cleanup is still an orphan deletion")
+		assert.Equal(t, StateDeletionInProgress, op.State)
+		dt.OnServiceCreationComplete(serviceName, true, nil)
+		assert.False(t, op.IsOrphan, "the new service belongs to the buffered pod")
+	}
+	assert.Equal(t, StateNotStarted, op.State)
 	op.State, op.InFlightState = StateCreationInProgress, StateCreationInProgress
 	inFlight := op.Config
 	op.InFlightConfig = &inFlight
@@ -1576,11 +1693,13 @@ func TestEgressConfigIsScheduledAfterSuccessfulCreation(t *testing.T) {
 	gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
 	gateway.Properties.IdleTimeoutInMinutes = ptr.To[int32](4)
 	m.nat.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(gateway, nil)
-	m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil)
+	m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+		Return([]*armnetwork.ServiceGatewayService{egressRegistration(serviceName, *gateway.ID)}, nil)
 	var written *int32
 	m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).
 		DoAndReturn(func(_ context.Context, _, _ string, desired armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
 			written = desired.Properties.IdleTimeoutInMinutes
+			desired.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
 			return &desired, nil
 		})
 	updater := newTestServiceUpdater(dt)
@@ -1592,6 +1711,99 @@ func TestEgressConfigIsScheduledAfterSuccessfulCreation(t *testing.T) {
 	}
 	assert.Equal(t, StateCreated, op.State)
 	assert.False(t, op.EgressConfigDirty)
+}
+
+func TestServiceUpdaterPreemptedRetries(t *testing.T) {
+	RegisterMetrics()
+	name := outboundServiceName("payments")
+	for _, tc := range []struct {
+		name      string
+		operation string
+		retries   int
+		revive    bool
+	}{
+		{"create", "create", 1, false},
+		{"update", "update", 2, false},
+		{"revived update", "update", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serviceOperationRetries.Reset()
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = testConfig(), m.factory
+			pod := egressIdleTestPod("member", "payments", "12")
+			dt.kubeClient = fake.NewSimpleClientset(pod)
+			dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
+			seedEgressIdleTestVotes(t, dt)
+			if tc.operation == "update" {
+				dt.NRPResources.NATGateways.Insert(name)
+			}
+			dt.AddPodWithUID(name, "test/member", string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
+			dt.queueEgressConfig(name)
+			op := dt.pendingServiceOps[name]
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			transient := errors.New("temporary NAT read failure")
+			m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, transient).Times(tc.retries)
+			for i := 1; i <= tc.retries; i++ {
+				updater.processBatch()
+				updater.wg.Wait()
+				assert.Equal(t, i, op.RetryCount)
+				op.NextRetryAt = time.Time{}
+			}
+
+			if tc.operation == "create" {
+				m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, transient)
+			} else {
+				_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+				gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+				gateway.Properties.IdleTimeoutInMinutes = ptr.To[int32](12)
+				m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil)
+				m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+					Return([]*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil)
+			}
+			// Delete after the retry is dispatched, before the engine records completion.
+			updater.onComplete = func(serviceName string, success bool, err error) {
+				if tc.operation == "create" {
+					assert.False(t, success)
+					dt.DeleteService(name, false, false)
+					assert.Equal(t, StateDeletionInProgress, op.State)
+				} else {
+					assert.True(t, success)
+					assert.NoError(t, dt.egressPodInformer.GetStore().Delete(pod))
+					dt.observeEgressConfigPod(pod, false)
+					dt.DeletePod(name, pod.Status.HostIP, []string{pod.Status.PodIP}, pod.Namespace, pod.Name, string(pod.UID))
+					assert.Equal(t, StateDeletionPending, op.State)
+					if tc.revive {
+						next := egressIdleTestPod("next", "payments", "12")
+						next.Status.PodIP, next.Status.PodIPs = "10.0.0.3", []v1.PodIP{{IP: "10.0.0.3"}}
+						assert.NoError(t, dt.egressPodInformer.GetStore().Add(next))
+						dt.observeEgressConfigPod(next, false)
+						dt.AddPodWithUID(name, "test/next", string(next.UID), next.Status.HostIP, next.Status.PodIP)
+					}
+				}
+				dt.OnServiceCreationComplete(serviceName, success, err)
+			}
+			updater.processBatch()
+			updater.wg.Wait()
+			if tc.revive {
+				assert.Equal(t, StateUpdateInProgress, op.State)
+				assert.True(t, op.EgressConfigDirty)
+			} else {
+				assert.Equal(t, StateDeletionInProgress, op.State)
+			}
+			assert.Zero(t, op.RetryCount, "the next operation must start with its own retry budget")
+			assert.True(t, op.NextRetryAt.IsZero())
+
+			observer := serviceOperationRetries.WithLabelValues(tc.operation, "outbound")
+			count, err := testutil.GetHistogramMetricCount(observer)
+			assert.NoError(t, err)
+			assert.Equal(t, uint64(1), count)
+			sum, err := testutil.GetHistogramMetricValue(observer)
+			assert.NoError(t, err)
+			assert.Equal(t, float64(tc.retries), sum, "deletion must not erase the interrupted operation's retries")
+		})
+	}
 }
 
 func TestEgressCreationRetryAfterRevivalRemainsCreation(t *testing.T) {
@@ -1660,8 +1872,15 @@ func TestEgressCreationRetryAfterRevivalRemainsCreation(t *testing.T) {
 
 func TestUpdateEgressIdleTimeout(t *testing.T) {
 	serviceName := outboundServiceName("payments")
+	cfg := testConfig()
+	id := fmt.Sprintf(consts.NatGatewayIDTemplate, cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, serviceName)
+	registered := egressRegistration(serviceName, id)
+	defaultService := egressRegistration(serviceName, id)
+	defaultService.Properties.IsDefault = ptr.To(true)
+	inbound := egressRegistration(serviceName, id)
+	inbound.Properties.ServiceType = ptr.To(armnetwork.ServiceTypeInbound)
 	for _, invalid := range []string{"payments", inboundServiceName("payments"), DefaultOutboundNATGatewayName} {
-		changed, err := newTestDiffTracker().updateEgressConfig(context.Background(), invalid, egressConfig{IdleTimeoutMinutes: 12})
+		changed, _, err := newTestDiffTracker().updateEgressConfig(context.Background(), invalid, egressConfig{IdleTimeoutMinutes: 12})
 		assert.Error(t, err)
 		assert.False(t, changed)
 	}
@@ -1669,7 +1888,7 @@ func TestUpdateEgressIdleTimeout(t *testing.T) {
 		name       string
 		edit       func(*DiffTracker, *armnetwork.NatGateway)
 		getErr     error
-		shared     bool
+		services   []*armnetwork.ServiceGatewayService
 		serviceErr error
 		putErr     error
 		wantGet    bool
@@ -1697,11 +1916,64 @@ func TestUpdateEgressIdleTimeout(t *testing.T) {
 		{name: "provisioning incomplete", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
 			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateUpdating)
 		}, wantGet: true, wantError: true},
+		{name: "creating", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateCreating)
+		}, wantGet: true, wantError: true},
+		{name: "deleting", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateDeleting)
+		}, wantGet: true, wantError: true},
+		{name: "canceled", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateCanceled)
+		}, wantGet: true, wantError: true},
+		{name: "missing provisioning state", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = nil
+		}, wantGet: true, wantError: true},
+		{name: "unknown provisioning state", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningState("Unknown"))
+		}, wantGet: true, wantError: true},
+		{name: "failed with old timeout", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+		}, wantGet: true, wantList: true, wantPut: true},
+		{name: "failed but not owned", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState, n.Tags = ptr.To(armnetwork.ProvisioningStateFailed), nil
+		}, wantGet: true, wantError: true},
+		{name: "failed without etag", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState, n.Etag = ptr.To(armnetwork.ProvisioningStateFailed), nil
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "failed but now default", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+		}, services: []*armnetwork.ServiceGatewayService{defaultService}, wantGet: true, wantList: true, wantError: true},
 		{name: "foreign link", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) {
 			n.Properties.ServiceGateway.ID = ptr.To("/subscriptions/other/resourceGroups/rg/providers/Microsoft.Network/serviceGateways/foreign")
 		}, wantGet: true, wantError: true},
 		{name: "service listing failure", serviceErr: errors.New("services unavailable"), wantGet: true, wantList: true, wantError: true},
-		{name: "shared gateway", shared: true, wantGet: true, wantList: true, wantError: true},
+		{name: "service gateway missing", serviceErr: notFoundError(), wantGet: true, wantList: true, wantError: true},
+		{name: "no registration", services: []*armnetwork.ServiceGatewayService{}, wantGet: true, wantList: true, wantError: true},
+		{name: "now default", services: []*armnetwork.ServiceGatewayService{defaultService}, wantGet: true, wantList: true, wantError: true},
+		{name: "wrong direction", services: []*armnetwork.ServiceGatewayService{inbound}, wantGet: true, wantList: true, wantError: true},
+		{name: "missing service properties", services: []*armnetwork.ServiceGatewayService{{Name: ptr.To(serviceName)}}, wantGet: true, wantList: true, wantError: true},
+		{name: "unknown service type", services: []*armnetwork.ServiceGatewayService{
+			{Name: ptr.To(serviceName), Properties: &armnetwork.ServiceGatewayServicePropertiesFormat{PublicNatGatewayID: ptr.To(id)}},
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "missing NAT ID", services: []*armnetwork.ServiceGatewayService{
+			{Name: ptr.To(serviceName), Properties: &armnetwork.ServiceGatewayServicePropertiesFormat{ServiceType: ptr.To(armnetwork.ServiceTypeOutbound)}},
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "same NAT name in another group", services: []*armnetwork.ServiceGatewayService{
+			egressRegistration(serviceName, byoNATGatewayARMID(serviceName)),
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "duplicate registration", services: []*armnetwork.ServiceGatewayService{
+			registered, egressRegistration(strings.ToUpper(serviceName), id),
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "shared gateway", services: []*armnetwork.ServiceGatewayService{
+			registered, egressRegistration("other-natgw", strings.ToUpper(id)),
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "unnamed gateway user", services: []*armnetwork.ServiceGatewayService{
+			egressRegistration("", id), registered,
+		}, wantGet: true, wantList: true, wantError: true},
+		{name: "incomplete service list", services: []*armnetwork.ServiceGatewayService{registered, nil}, wantGet: true, wantList: true, wantError: true},
+		{name: "unrelated gateway and case-insensitive binding", services: []*armnetwork.ServiceGatewayService{
+			egressRegistration("other-natgw", byoNATGatewayARMID("other")), egressRegistration(strings.ToUpper(serviceName), strings.ToUpper(id)),
+		}, wantGet: true, wantList: true, wantPut: true},
 		{name: "missing etag", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) { n.Etag = nil }, wantGet: true, wantList: true, wantError: true},
 		{name: "wildcard etag", edit: func(_ *DiffTracker, n *armnetwork.NatGateway) { n.Etag = ptr.To("*") }, wantGet: true, wantList: true, wantError: true},
 		{name: "write failure", putErr: errors.New("PUT result unknown"), wantGet: true, wantList: true, wantPut: true, wantError: true},
@@ -1720,7 +1992,8 @@ func TestUpdateEgressIdleTimeout(t *testing.T) {
 			m := newOutboundMocks(ctrl)
 			dt := newOutboundDiffTracker(serviceName, m, nil)
 			dt.pendingServiceOps[serviceName].State = StateUpdateInProgress
-			id := fmt.Sprintf(consts.NatGatewayIDTemplate, dt.config.networkResourceSubscriptionID(), dt.config.ResourceGroup, serviceName)
+			dt.egressPodInformer = newEgressIdleTestInformer(t, egressIdleTestPod("member", "payments", "12"))
+			seedEgressIdleTestVotes(t, dt)
 			gateway := &armnetwork.NatGateway{
 				Name: ptr.To(serviceName), ID: ptr.To(id), Etag: ptr.To(`W/"version-1"`),
 				Location: ptr.To("eastus"), Zones: []*string{ptr.To("1")},
@@ -1743,26 +2016,34 @@ func TestUpdateEgressIdleTimeout(t *testing.T) {
 				m.nat.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(gateway, test.getErr)
 			}
 			if test.wantList {
-				var services []*armnetwork.ServiceGatewayService
-				if test.shared {
-					services = []*armnetwork.ServiceGatewayService{{Name: ptr.To("other"),
-						Properties: &armnetwork.ServiceGatewayServicePropertiesFormat{PublicNatGatewayID: ptr.To(id)}}}
+				services := test.services
+				if services == nil && test.serviceErr == nil {
+					services = []*armnetwork.ServiceGatewayService{registered}
 				}
 				m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(services, test.serviceErr)
 			}
 			if test.wantPut {
 				want, properties := *gateway, *gateway.Properties
+				properties.ProvisioningState = nil
 				properties.IdleTimeoutInMinutes = ptr.To[int32](12)
 				want.Properties = &properties
 				m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).
 					DoAndReturn(func(_ context.Context, _, _ string, got armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
-						assert.Equal(t, want, got, "only the idle timeout may change")
+						assert.Equal(t, want, got, "preserve every other configured property")
 						assert.Equal(t, int32(4), *gateway.Properties.IdleTimeoutInMinutes, "the fetched object must not be mutated")
+						got.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+						got.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(strings.ToUpper(cfg.ServiceGatewayResourceID()))}
 						return &got, test.putErr
 					})
 			}
-			changed, err := dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
+			changed, _, err := dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
 			assert.Equal(t, test.wantPut && !test.wantError, changed)
+			if test.serviceErr != nil {
+				assert.ErrorIs(t, err, test.serviceErr)
+			}
+			if test.putErr != nil {
+				assert.ErrorIs(t, err, test.putErr)
+			}
 			if test.wantError {
 				assert.Error(t, err)
 			} else {
@@ -1770,6 +2051,462 @@ func TestUpdateEgressIdleTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEgressConfigRequiresConfirmedRepair(t *testing.T) {
+	name := outboundServiceName("payments")
+	for _, tc := range []struct {
+		name string
+		edit func(*armnetwork.NatGateway)
+	}{
+		{"still failed", func(n *armnetwork.NatGateway) {
+			n.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+		}},
+		{"no state", func(n *armnetwork.NatGateway) { n.Properties.ProvisioningState = nil }},
+		{"wrong timeout", func(n *armnetwork.NatGateway) { n.Properties.IdleTimeoutInMinutes = ptr.To[int32](8) }},
+		{"no timeout", func(n *armnetwork.NatGateway) { n.Properties.IdleTimeoutInMinutes = nil }},
+		{"another gateway", func(n *armnetwork.NatGateway) { n.ID = ptr.To(byoNATGatewayARMID(name)) }},
+		{"wrong name", func(n *armnetwork.NatGateway) { n.Name = ptr.To("other-natgw") }},
+		{"missing ownership", func(n *armnetwork.NatGateway) { n.Tags = nil }},
+		{"lost ownership", func(n *armnetwork.NatGateway) {
+			n.Tags = map[string]*string{consts.ServiceGatewayManagedTagKey: ptr.To("false")}
+		}},
+		{"missing link", func(n *armnetwork.NatGateway) { n.Properties.ServiceGateway = nil }},
+		{"wrong link", func(n *armnetwork.NatGateway) {
+			n.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To("/subscriptions/other/resourceGroups/rg/providers/Microsoft.Network/serviceGateways/sgw")}
+		}},
+		{"no properties", func(n *armnetwork.NatGateway) { n.Properties = nil }},
+		{"no resource", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newOutboundDiffTracker(name, m, nil)
+			dt.pendingServiceOps[name].State = StateUpdateInProgress
+			dt.egressPodInformer = newEgressIdleTestInformer(t, egressIdleTestPod("member", "payments", "12"))
+			seedEgressIdleTestVotes(t, dt)
+			_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+			gateway.Etag = ptr.To(`W/"failed"`)
+			gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateFailed)
+			gateway.Properties.IdleTimeoutInMinutes = ptr.To[int32](12)
+			m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil)
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				Return([]*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil)
+			m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, result armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+					if tc.edit == nil {
+						return nil, nil
+					}
+					result.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+					tc.edit(&result)
+					return &result, nil
+				})
+			changed, _, err := dt.updateEgressConfig(context.Background(), name, egressConfig{IdleTimeoutMinutes: 12})
+			assert.Error(t, err)
+			assert.False(t, isTerminalError(err))
+			assert.False(t, changed)
+			assert.Equal(t, armnetwork.ProvisioningStateFailed, *gateway.Properties.ProvisioningState)
+		})
+	}
+}
+
+func TestEgressConfigRechecksVotesAfterAzureReads(t *testing.T) {
+	name := outboundServiceName("payments")
+	for _, tc := range []struct {
+		name       string
+		current    int32
+		votes      []string
+		cacheOnly  bool
+		wantWrites []int32
+	}{
+		{name: "conflict", current: 20, votes: []string{"20"}},
+		{name: "invalid", current: 20, votes: []string{"121"}},
+		{name: "matching gateway but votes conflict", current: 12, votes: []string{"20"}},
+		{name: "cache ahead of callback", current: 20, votes: []string{"20"}, cacheOnly: true},
+		{name: "new consensus", current: 20, votes: []string{"30", "30"}, wantWrites: []int32{30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newOutboundDiffTracker(name, m, nil)
+			op := dt.pendingServiceOps[name]
+			op.State = StateCreated
+			a, b := egressIdleTestPod("a", "payments", "12"), egressIdleTestPod("b", "payments", "12")
+			b.Status.PodIP, b.Status.PodIPs = "10.0.0.3", []v1.PodIP{{IP: "10.0.0.3"}}
+			dt.egressPodInformer = newEgressIdleTestInformer(t, a, b)
+			seedEgressIdleTestVotes(t, dt)
+			pods := []*v1.Pod{a, b}
+			for _, pod := range pods {
+				dt.AddPodWithUID(name, "test/"+pod.Name, string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
+			}
+			recorder := record.NewFakeRecorder(16)
+			dt.SetEventRecorder(recorder)
+
+			_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+			gateway.Etag = ptr.To(`W/"initial"`)
+			gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			gateway.Properties.IdleTimeoutInMinutes = ptr.To(tc.current)
+			reads := 1 + len(tc.wantWrites)
+			m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil).Times(reads)
+			var change sync.Once
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				DoAndReturn(func(context.Context, string, string) ([]*armnetwork.ServiceGatewayService, error) {
+					change.Do(func() {
+						for i, vote := range tc.votes {
+							pod := pods[i].DeepCopy()
+							pod.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = vote
+							assert.NoError(t, dt.egressPodInformer.GetStore().Update(pod))
+							if !tc.cacheOnly {
+								dt.observeEgressConfigPod(pod, false)
+							}
+						}
+					})
+					return []*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil
+				}).Times(reads)
+			var writes []int32
+			m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, desired armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+					writes = append(writes, *desired.Properties.IdleTimeoutInMinutes)
+					desired.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+					return &desired, nil
+				}).AnyTimes()
+
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			dt.queueEgressConfig(name)
+			updater.processBatch()
+			updater.wg.Wait()
+			assert.Empty(t, writes, "the original 12-minute decision is stale")
+			assert.Equal(t, StateUpdateInProgress, op.State)
+			assert.Zero(t, op.RetryCount, "a superseded decision is not an Azure failure")
+			for len(recorder.Events) > 0 {
+				event := <-recorder.Events
+				assert.NotContains(t, event, consts.ServiceEgressGatewayReasonConfigApplied)
+				assert.NotContains(t, event, consts.ServiceEgressGatewayReasonConfigRetrying)
+			}
+
+			if tc.cacheOnly {
+				dt.observeEgressConfigPod(a, false)
+			}
+			updater.processBatch()
+			updater.wg.Wait()
+			assert.Equal(t, tc.wantWrites, writes)
+			assert.Equal(t, StateCreated, op.State)
+		})
+	}
+}
+
+func TestEgressConfigNotifiesCurrentVoters(t *testing.T) {
+	name := outboundServiceName("payments")
+	for _, tc := range []struct {
+		name       string
+		before     string
+		after      string
+		duringPut  bool
+		fail       bool
+		wantReason string
+	}{
+		{name: "matching read", before: "4", after: "4", wantReason: consts.ServiceEgressGatewayReasonConfigApplied},
+		{name: "explicit default added", after: "4", wantReason: consts.ServiceEgressGatewayReasonConfigApplied},
+		{name: "explicit default removed", before: "4"},
+		{name: "failed read", before: "12", after: "12", fail: true, wantReason: consts.ServiceEgressGatewayReasonConfigRetrying},
+		{name: "successful write", before: "12", after: "12", duringPut: true, wantReason: consts.ServiceEgressGatewayReasonConfigApplied},
+		{name: "failed write", before: "12", after: "12", duringPut: true, fail: true, wantReason: consts.ServiceEgressGatewayReasonConfigRetrying},
+		{name: "changed vote during write", before: "12", after: "20", duringPut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newOutboundDiffTracker(name, m, nil)
+			op := dt.pendingServiceOps[name]
+			op.State = StateCreated
+			old := egressIdleTestPod("member", "payments", tc.before)
+			current := egressIdleTestPod("member", "payments", tc.after)
+			if tc.before == tc.after {
+				current.UID = "replacement"
+			}
+			informer := newEgressIdleTestInformer(t, old)
+			dt.egressPodInformer = informer
+			seedEgressIdleTestVotes(t, dt)
+			recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(4)}
+			dt.SetEventRecorder(recorder)
+			observe := func() {
+				assert.NoError(t, informer.GetStore().Update(current))
+				dt.observeEgressConfigPod(current, false)
+			}
+			_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+			gateway.Etag = ptr.To(`W/"initial"`)
+			gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			gateway.Properties.IdleTimeoutInMinutes = ptr.To[int32](4)
+			m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil)
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				DoAndReturn(func(context.Context, string, string) ([]*armnetwork.ServiceGatewayService, error) {
+					if !tc.duringPut {
+						observe()
+						if tc.fail {
+							return nil, errors.New("registration read failed")
+						}
+					}
+					return []*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil
+				})
+			if tc.duringPut {
+				m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _, _ string, desired armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+						observe()
+						if tc.fail {
+							return nil, errors.New("timeout write failed")
+						}
+						desired.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+						return &desired, nil
+					})
+			}
+
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			dt.queueEgressConfig(name)
+			updater.processBatch()
+			updater.wg.Wait()
+			assert.Equal(t, wantedCalls(tc.fail), op.RetryCount)
+			assert.Equal(t, tc.after == "20", op.EgressConfigDirty)
+			if tc.wantReason == "" {
+				assert.Empty(t, recorder.objects)
+			} else if assert.Len(t, recorder.objects, 1) {
+				assert.Same(t, current, recorder.objects[0])
+				assert.Contains(t, <-recorder.Events, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestEgressConfigAppliedWithDelayedVotes(t *testing.T) {
+	name := outboundServiceName("payments")
+	a := egressIdleTestPod("a", "payments", "12")
+	b := egressIdleTestPod("b", "payments", "012")
+	b.Namespace = "team-b"
+	b.Status.PodIP, b.Status.PodIPs = "10.0.0.3", []v1.PodIP{{IP: "10.0.0.3"}}
+	replacement := a.DeepCopy()
+	replacement.UID = "replacement"
+	implicitA, implicitB := a.DeepCopy(), b.DeepCopy()
+	implicitA.Annotations, implicitB.Annotations = nil, nil
+
+	for _, tc := range []struct {
+		name    string
+		initial []*v1.Pod
+		during  []any
+		live    int32
+		want    []runtime.Object
+	}{
+		{"agreeing join", []*v1.Pod{a}, []any{a, b}, 4, []runtime.Object{a, b}},
+		{"replacement UID", []*v1.Pod{a}, []any{replacement}, 4, []runtime.Object{replacement}},
+		{"departure", []*v1.Pod{a, b}, []any{b}, 4, []runtime.Object{b}},
+		{"implicit reset", []*v1.Pod{implicitA}, []any{implicitA, implicitB}, 12, []runtime.Object{implicitA, implicitB}},
+		{"conflicting join", []*v1.Pod{a}, []any{a, egressIdleTestPod("c", "payments", "20")}, 4, nil},
+		{"invalid join", []*v1.Pod{a}, []any{a, egressIdleTestPod("c", "payments", "121")}, 4, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newOutboundDiffTracker(name, m, nil)
+			op := dt.pendingServiceOps[name]
+			op.State = StateCreated
+			dt.egressPodInformer = newEgressIdleTestInformer(t, tc.initial...)
+			seedEgressIdleTestVotes(t, dt)
+			recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(4)}
+			dt.SetEventRecorder(recorder)
+
+			_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+			gateway.Etag = ptr.To(`W/"initial"`)
+			gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			gateway.Properties.IdleTimeoutInMinutes = ptr.To(tc.live)
+			m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil)
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				Return([]*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil)
+			m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _, _ string, desired armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+					// Advance the index without delivering its callbacks until after the PUT.
+					assert.NoError(t, dt.egressPodInformer.GetStore().Replace(tc.during, "2"))
+					desired.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+					return &desired, nil
+				})
+
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			dt.queueEgressConfig(name)
+			updater.processBatch()
+			updater.wg.Wait()
+			assert.ElementsMatch(t, tc.want, recorder.objects)
+			for _, event := range drainEvents(&recorder.FakeRecorder) {
+				assert.Contains(t, event, consts.ServiceEgressGatewayReasonConfigApplied)
+			}
+			assert.Equal(t, StateCreated, op.State)
+			assert.Zero(t, op.RetryCount)
+		})
+	}
+}
+
+func TestEgressConfigWaitsForCurrentRegistration(t *testing.T) {
+	name := outboundServiceName("payments")
+	m := newOutboundMocks(gomock.NewController(t))
+	dt := newOutboundDiffTracker(name, m, nil)
+	op := dt.pendingServiceOps[name]
+	op.State = StateCreated
+	pod := egressIdleTestPod("p", "payments", "12")
+	dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
+	seedEgressIdleTestVotes(t, dt)
+	dt.pendingPods[name] = []PendingPodUpdate{{PodKey: "test/p", PodUID: string(pod.UID)}}
+	recorder := record.NewFakeRecorder(4)
+	dt.SetEventRecorder(recorder)
+
+	_, gateway, _ := buildOutboundServiceResources(name, nil, dt.config)
+	gateway.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+	gateway.Properties.IdleTimeoutInMinutes = ptr.To[int32](12)
+	m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&gateway, nil).Times(2)
+	gomock.InOrder(
+		m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+			Return([]*armnetwork.ServiceGatewayService{egressRegistration(name, byoNATGatewayARMID("payments"))}, nil),
+		m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+			Return([]*armnetwork.ServiceGatewayService{egressRegistration(name, *gateway.ID)}, nil),
+	)
+
+	updater := newTestServiceUpdater(dt)
+	updater.onComplete = dt.OnServiceCreationComplete
+	dt.queueEgressConfig(name)
+	updater.processBatch()
+	updater.wg.Wait()
+	assert.Equal(t, StateUpdateInProgress, op.State)
+	assert.Equal(t, 1, op.RetryCount)
+	if assert.Len(t, recorder.Events, 1) {
+		assert.Contains(t, <-recorder.Events, consts.ServiceEgressGatewayReasonConfigRetrying)
+	}
+
+	op.NextRetryAt = time.Time{}
+	updater.processBatch()
+	updater.wg.Wait()
+	assert.Equal(t, StateCreated, op.State)
+	if assert.Len(t, recorder.Events, 1) {
+		assert.Contains(t, <-recorder.Events, consts.ServiceEgressGatewayReasonConfigApplied)
+	}
+}
+
+func TestEgressConflictNotifiesJoiningVoters(t *testing.T) {
+	name := outboundServiceName("payments")
+	dt := newOutboundDiffTracker(name, newOutboundMocks(gomock.NewController(t)), nil)
+	op := dt.pendingServiceOps[name]
+	op.State = StateCreated
+	first := egressIdleTestPod("member", "payments", "12")
+	informer := newEgressIdleTestInformer(t, first)
+	dt.egressPodInformer = informer
+	seedEgressIdleTestVotes(t, dt)
+	dt.AddPodWithUID(name, "test/member", string(first.UID), first.Status.HostIP, first.Status.PodIP)
+	recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(12)}
+	dt.SetEventRecorder(recorder)
+
+	// The vote is observed before the finalizer GET and address registration.
+	second := egressIdleTestPod("member", "PAYMENTS", "20")
+	second.Namespace, second.UID = "team-b", "second"
+	second.Status.PodIP = "10.0.0.3"
+	second.Status.PodIPs = []v1.PodIP{{IP: "10.0.0.3"}, {IP: "fd00::3"}}
+	second.Status.HostIPs = []v1.HostIP{{IP: second.Status.HostIP}, {IP: "fd00::1"}}
+	assert.NoError(t, informer.GetStore().Add(second))
+	dt.observeEgressConfigPod(second, false)
+	updater := newTestServiceUpdater(dt)
+	updater.onComplete = dt.OnServiceCreationComplete
+	updater.processBatch()
+	updater.wg.Wait()
+	assert.Equal(t, StateCreated, op.State)
+	assert.ElementsMatch(t, []runtime.Object{first, second}, recorder.objects)
+	if assert.Len(t, recorder.Events, 2) {
+		for range 2 {
+			assert.Contains(t, <-recorder.Events, consts.ServiceEgressGatewayReasonConfigConflict)
+		}
+	}
+
+	third := egressIdleTestPod("third", "payments", "30")
+	third.Status.PodIP, third.Status.PodIPs = "10.0.0.4", []v1.PodIP{{IP: "10.0.0.4"}}
+	assert.NoError(t, informer.GetStore().Add(third))
+	dt.observeEgressConfigPod(third, false)
+	dt.observeEgressConfigPod(third, false)
+	assert.Equal(t, StateCreated, op.State, "joining an existing conflict must not requeue the group")
+	assert.ElementsMatch(t, []runtime.Object{first, second, third}, recorder.objects)
+	if assert.Len(t, recorder.Events, 1) {
+		assert.Contains(t, <-recorder.Events, consts.ServiceEgressGatewayReasonConfigConflict)
+	}
+
+	replacement := third.DeepCopy()
+	replacement.UID = "new-third"
+	assert.NoError(t, informer.GetStore().Update(replacement))
+	dt.observeEgressConfigPod(third, false)
+	dt.observeEgressConfigPod(replacement, false)
+	if assert.Len(t, recorder.objects, 4) {
+		assert.Equal(t, replacement, recorder.objects[3], "a stale callback must notify only the current UID")
+	}
+}
+
+func TestEgressInvalidGroupNotifiesJoiningVoter(t *testing.T) {
+	name := outboundServiceName("payments")
+	dt := newOutboundDiffTracker(name, newOutboundMocks(gomock.NewController(t)), nil)
+	op := dt.pendingServiceOps[name]
+	op.State = StateCreated
+	invalid := egressIdleTestPod("invalid", "payments", "121")
+	informer := newEgressIdleTestInformer(t, invalid)
+	dt.egressPodInformer = informer
+	seedEgressIdleTestVotes(t, dt)
+	recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(8)}
+	dt.SetEventRecorder(recorder)
+
+	join := egressIdleTestPod("member", "payments", "12")
+	join.Namespace = "team-b"
+	assert.NoError(t, informer.GetStore().Add(join))
+	dt.observeEgressConfigPod(join, false)
+	dt.observeEgressConfigPod(join, false)
+	assert.Equal(t, StateCreated, op.State)
+	assert.Equal(t, []runtime.Object{join}, recorder.objects)
+	if assert.Len(t, recorder.Events, 1) {
+		assert.Contains(t, <-recorder.Events, errInvalidEgressVotes.Error())
+	}
+
+	// The invalid vote was corrected in the store before the handler saw that update.
+	corrected := invalid.DeepCopy()
+	corrected.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = "12"
+	assert.NoError(t, informer.GetStore().Update(corrected))
+	replacement := join.DeepCopy()
+	replacement.UID = "replacement"
+	assert.NoError(t, informer.GetStore().Update(replacement))
+	dt.observeEgressConfigPod(join, false)
+	assert.Empty(t, recorder.Events)
+	assert.True(t, op.EgressConfigDirty)
+}
+
+func TestEgressConflictJoinDuringDispatch(t *testing.T) {
+	name := outboundServiceName("payments")
+	dt := newOutboundDiffTracker(name, newOutboundMocks(gomock.NewController(t)), nil)
+	dt.pendingServiceOps[name].State = StateCreated
+	a, b := egressIdleTestPod("a", "payments", "12"), egressIdleTestPod("b", "payments", "20")
+	informer := newEgressIdleTestInformer(t, a, b)
+	dt.egressPodInformer = informer
+	seedEgressIdleTestVotes(t, dt)
+	recorder := &captureRecorder{FakeRecorder: *record.NewFakeRecorder(8)}
+	dt.SetEventRecorder(recorder)
+
+	updater := newTestServiceUpdater(dt)
+	updater.onComplete = dt.OnServiceCreationComplete
+	updater.semaphore = make(chan struct{}, 1)
+	updater.semaphore <- struct{}{}
+	dt.queueEgressConfig(name)
+	updater.processBatch()
+	c := egressIdleTestPod("c", "payments", "12")
+	assert.NoError(t, informer.GetStore().Add(c))
+	dt.observeEgressConfigPod(c, false)
+	<-updater.semaphore
+	updater.wg.Wait()
+	assert.ElementsMatch(t, []runtime.Object{a, b, c}, recorder.objects, "the pending group notification already covers the join")
+
+	// The store has the correction but its callback has not updated the counters yet.
+	corrected := b.DeepCopy()
+	corrected.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = "12"
+	assert.NoError(t, informer.GetStore().Update(corrected))
+	replacement := c.DeepCopy()
+	replacement.UID = "replacement"
+	assert.NoError(t, informer.GetStore().Update(replacement))
+	dt.observeEgressConfigPod(c, false)
+	assert.Len(t, recorder.objects, 3, "do not warn a replacement about a conflict already resolved in the cache")
+	assert.True(t, dt.pendingServiceOps[name].EgressConfigDirty, "reconsider the conflict once the cache and counters agree")
 }
 
 func TestReconcileEgressIdleTimeoutDoesNotWriteBlockedConfiguration(t *testing.T) {
@@ -1801,6 +2538,8 @@ func TestReconcileEgressIdleTimeoutDoesNotWriteBlockedConfiguration(t *testing.T
 			}
 			dt.egressPodInformer = newEgressIdleTestInformer(t, test.pods...)
 			seedEgressIdleTestVotes(t, dt)
+			dt.NRPResources.NATGateways.Insert(serviceName)
+			dt.queueEgressConfig(serviceName)
 			for _, pod := range test.pods {
 				dt.pendingPods[serviceName] = append(dt.pendingPods[serviceName], PendingPodUpdate{
 					PodKey: pod.Namespace + "/" + pod.Name, PodUID: string(pod.UID),

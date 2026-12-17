@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -731,26 +732,8 @@ const defaultPollInterval = 10 * time.Second
 //     happens transiently while a node's IP changes) and locations that are not a live view of
 //     state are skipped, so a tombstoned entry cannot inflate the total.
 func countRegisteredEndpoints(serviceID string) (int, error) {
-	alResponse, err := queryServiceGatewayAddressLocations()
-	if err != nil {
-		return 0, fmt.Errorf("query Service Gateway address locations: %w", err)
-	}
-	seen := make(map[string]struct{})
-	for _, location := range alResponse.Value {
-		// A delete-shaped location describes addresses being removed, not addresses in service.
-		if strings.EqualFold(location.AddressUpdateAction, "Delete") {
-			continue
-		}
-		for _, addr := range location.Addresses {
-			for _, svc := range addr.Services {
-				if svc == serviceID {
-					seen[addr.Address] = struct{}{}
-					break
-				}
-			}
-		}
-	}
-	return len(seen), nil
+	addresses, err := registeredAddressesFor(serviceID)
+	return len(addresses), err
 }
 
 // registeredAddressesFor returns the exact set of addresses the Service Gateway has registered for
@@ -765,18 +748,24 @@ func registeredAddressesFor(serviceID string) (map[string]struct{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("query Service Gateway address locations: %w", err)
 	}
+	return registeredAddressesIn(alResponse.Value, serviceID)
+}
+
+func registeredAddressesIn(locations []ServiceGatewayAddressLocation, serviceID string) (map[string]struct{}, error) {
 	addrs := make(map[string]struct{})
-	for _, location := range alResponse.Value {
+	for _, location := range locations {
 		if strings.EqualFold(location.AddressUpdateAction, "Delete") {
 			continue
 		}
 		for _, addr := range location.Addresses {
-			for _, svc := range addr.Services {
-				if svc == serviceID {
-					addrs[addr.Address] = struct{}{}
-					break
-				}
+			if !slices.Contains(addr.Services, serviceID) {
+				continue
 			}
+			ip := net.ParseIP(addr.Address)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid IP address %q registered for %s", addr.Address, serviceID)
+			}
+			addrs[ip.String()] = struct{}{}
 		}
 	}
 	return addrs, nil
@@ -793,6 +782,23 @@ func registeredAddressesMatchErr(serviceID string, want map[string]struct{}) err
 }
 
 func registeredAddressSetsMatchErr(serviceID string, got, want map[string]struct{}) error {
+	// Avoid rebuilding the usual matching sets. Batch checks can supply raw Azure IPs.
+	if maps.Equal(got, want) {
+		for addr := range got {
+			if net.ParseIP(addr) == nil {
+				return fmt.Errorf("invalid IP address %q for %s", addr, serviceID)
+			}
+		}
+		return nil
+	}
+	got, err := canonicalAddressSet(serviceID, got)
+	if err != nil {
+		return err
+	}
+	want, err = canonicalAddressSet(serviceID, want)
+	if err != nil {
+		return err
+	}
 	var missing, unexpected []string
 	for addr := range want {
 		if _, ok := got[addr]; !ok {
@@ -811,6 +817,18 @@ func registeredAddressSetsMatchErr(serviceID string, got, want map[string]struct
 			serviceID, missing, unexpected)
 	}
 	return nil
+}
+
+func canonicalAddressSet(serviceID string, addresses map[string]struct{}) (map[string]struct{}, error) {
+	set := make(map[string]struct{}, len(addresses))
+	for addr := range addresses {
+		ip := net.ParseIP(addr)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid IP address %q for %s", addr, serviceID)
+		}
+		set[ip.String()] = struct{}{}
+	}
+	return set, nil
 }
 
 // podIPSet collects assigned pod addresses, not a pod count or a Service's served families.
@@ -1118,6 +1136,8 @@ func TestEgressPodsRegisteredErr(t *testing.T) {
 	}{
 		{"IPv4", [][]string{{"10.1.0.1"}, {"10.1.0.2"}}, []string{"10.1.0.1", "10.1.0.2"}, 2, false, ""},
 		{"dual-stack", [][]string{{"10.1.0.1", "fd00:1::1"}, {"10.1.0.2", "fd00:1::2"}}, []string{"10.1.0.1", "fd00:1::1", "10.1.0.2", "fd00:1::2"}, 2, false, ""},
+		{"equivalent IPv6 spellings", [][]string{{"10.1.0.1", "fd00:1::1"}}, []string{"10.1.0.1", "FD00:1::1", "fd00:0001:0:0:0:0:0:0001"}, 1, false, ""},
+		{"malformed extra address", [][]string{{"10.1.0.1"}}, []string{"10.1.0.1", "fd00:::1"}, 1, false, "invalid IP address"},
 		{"mixed families", [][]string{{"10.1.0.1"}, {"10.1.0.2", "fd00:1::2"}}, []string{"10.1.0.1", "10.1.0.2", "fd00:1::2"}, 2, false, ""},
 		{"shared address", [][]string{{"10.1.0.1"}, {"10.1.0.1"}}, []string{"10.1.0.1"}, 2, false, ""},
 		{"missing family", [][]string{{"10.1.0.1", "fd00:1::1"}}, []string{"10.1.0.1"}, 1, false, "do not match"},
@@ -1186,6 +1206,10 @@ esac
 				g.Expect(err).To(MatchError(ContainSubstring(tt.wantErrPart)))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
+				want, _, err := livePodIPsWithLabel(cs, "test", egressLabel, "egress")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(registeredAddressesFor(service.Name)).To(Equal(want))
+				g.Expect(countRegisteredEndpoints(service.Name)).To(Equal(len(want)))
 			}
 		})
 	}
@@ -1441,6 +1465,11 @@ func TestLivePodAddressSets(t *testing.T) {
 }
 
 func TestRegisteredAddressSetsMatchErr(t *testing.T) {
+	invalid := map[string]struct{}{"2001:db8:::1": {}}
+	if err := registeredAddressSetsMatchErr("team-natgw", invalid, invalid); err == nil {
+		t.Fatal("matching malformed addresses must not pass")
+	}
+
 	want := map[string]struct{}{"10.244.0.1": {}, "2001:db8::1": {}}
 	for _, tc := range []struct {
 		name string
@@ -1448,6 +1477,10 @@ func TestRegisteredAddressSetsMatchErr(t *testing.T) {
 		fail bool
 	}{
 		{"both families", want, false},
+		{"equivalent IPv6", map[string]struct{}{"10.244.0.1": {}, "2001:0DB8:0:0:0:0:0:0001": {}}, false},
+		{"duplicate IPv6 spellings", map[string]struct{}{"10.244.0.1": {}, "2001:db8::1": {}, "2001:DB8::01": {}}, false},
+		{"same count but different IPv6", map[string]struct{}{"10.244.0.1": {}, "2001:DB8::2": {}}, true},
+		{"malformed extra IPv6", map[string]struct{}{"10.244.0.1": {}, "2001:db8::1": {}, "2001:db8:::1": {}}, true},
 		{"missing IPv6", map[string]struct{}{"10.244.0.1": {}}, true},
 		{"same count but wrong survivor", map[string]struct{}{"10.244.0.2": {}, "2001:db8::1": {}}, true},
 		{"extra stale address", map[string]struct{}{"10.244.0.1": {}, "2001:db8::1": {}, "10.244.0.2": {}}, true},
@@ -1456,6 +1489,9 @@ func TestRegisteredAddressSetsMatchErr(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := registeredAddressSetsMatchErr("team-natgw", tc.got, want); (err != nil) != tc.fail {
 				t.Fatalf("error=%v, want failure=%t", err, tc.fail)
+			}
+			if err := registeredAddressSetsMatchErr("team-natgw", want, tc.got); (err != nil) != tc.fail {
+				t.Fatalf("reversed sets: error=%v, want failure=%t", err, tc.fail)
 			}
 		})
 	}

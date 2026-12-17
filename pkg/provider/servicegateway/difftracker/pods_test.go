@@ -166,6 +166,12 @@ func TestSetUpPodInformerEgressIdleUsesTheCompleteCurrentCache(t *testing.T) {
 		return dt.egressVotesReady && errors.Is(voteErr, errEgressConfigConflict)
 	}, 5*time.Second, 10*time.Millisecond)
 
+	dt.mu.Lock()
+	members, err := dt.currentEgressVotersLocked(serviceName, true)
+	dt.mu.Unlock()
+	assert.NoError(t, err)
+	assert.Len(t, members, 2, "the running informer must index both spellings of the gateway label")
+
 	current, err := kube.CoreV1().Pods("test").Get(context.Background(), "b", metav1.GetOptions{})
 	assert.NoError(t, err)
 	current.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = "12"

@@ -309,6 +309,7 @@ func (s *ServiceUpdater) processBatch() {
 			}
 			opState.State = StateCreationInProgress
 			opState.InFlightState = StateCreationInProgress
+			opState.InFlightRetryCount = opState.RetryCount
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config
 			opState.InFlightConfig = &configSnapshot
@@ -349,8 +350,8 @@ func (s *ServiceUpdater) processBatch() {
 			if s.retryGate(serviceName, opState) {
 				continue
 			}
-			opState.EgressConfigDirty = false
 			opState.InFlightState = StateUpdateInProgress
+			opState.InFlightRetryCount = opState.RetryCount
 			// Snapshot the desired config so OnServiceCreationComplete can detect drift.
 			opState.OperationStartedAt = time.Now()
 			configSnapshot := opState.Config

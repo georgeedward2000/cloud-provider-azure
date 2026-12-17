@@ -66,17 +66,6 @@ func (v *egressConfigVotes) set(key string, vote egressPodVote) (oldIdentity str
 	return oldIdentity, oldIdentity != "" || vote.Identity != ""
 }
 
-func (v *egressConfigVotes) remove(key string, uid types.UID) (identity string, changed bool) {
-	old, exists := v.byPod[key]
-	if !exists || old.UID != uid {
-		return "", false
-	}
-	delete(v.byPod, key)
-	v.count(old, -1)
-	v.prune(old.Identity)
-	return old.Identity, true
-}
-
 func (v *egressConfigVotes) count(vote egressPodVote, delta int) {
 	group := v.byIdentity[vote.Identity]
 	if group == nil {

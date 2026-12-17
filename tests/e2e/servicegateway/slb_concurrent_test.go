@@ -387,9 +387,11 @@ var _ = Describe("SLB - Concurrent Services", Label(slbTestLabel), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(podCount).To(Equal(podsPerService))
 			name := inboundServiceName(string(service.UID))
-			Expect(registeredAddressSetsMatchErr(name, serviceToAddresses[name], want)).To(Succeed())
+			registered, err := canonicalAddressSet(name, serviceToAddresses[name])
+			Expect(err).NotTo(HaveOccurred())
+			Expect(registeredAddressSetsMatchErr(name, registered, want)).To(Succeed())
 			expectedAddresses += len(want)
-			if len(serviceToAddresses[name]) == len(want) {
+			if len(registered) == len(want) {
 				servicesWithCorrectPodCount++
 			}
 		}

@@ -805,8 +805,11 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 			}
 		}
 	}
-	inFlightState := opState.InFlightState
-	opState.InFlightState = StateNotStarted
+	inFlightState, inFlightRetries := opState.InFlightState, opState.InFlightRetryCount
+	opState.InFlightState, opState.InFlightRetryCount = StateNotStarted, 0
+	if inFlightState == StateNotStarted {
+		inFlightRetries = opState.RetryCount
+	}
 
 	// Measure latency from when the operation was dispatched (in processBatch), not from
 	// this callback which runs after the Azure work is done. Fall back to now if unset.
@@ -845,7 +848,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 		recordServiceOperation(preemptOp, opState.Config.IsInbound, startTime, err, preemptErrCode, opState.IsOrphan)
 		// The preempted operation ends here, so observe its retries too. Recording the operation
 		// without them leaves the histogram counting fewer operations than the counter does.
-		recordServiceOperationRetries(preemptOp, opState.Config.IsInbound, opState.RetryCount)
+		recordServiceOperationRetries(preemptOp, opState.Config.IsInbound, inFlightRetries)
 		hasLocations := dt.serviceHasLocationsInNRP(serviceName)
 		if !hasLocations {
 			// Ready for immediate deletion.
@@ -889,7 +892,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 		if success {
 			dt.logger.V(2).Info("Reconciled service update", "service", serviceName)
 			recordServiceOperation("update", opState.Config.IsInbound, startTime, nil, "", opState.IsOrphan)
-			recordServiceOperationRetries("update", opState.Config.IsInbound, opState.RetryCount)
+			recordServiceOperationRetries("update", opState.Config.IsInbound, inFlightRetries)
 			// Persist the config that was actually applied (snapshot at dispatch time).
 			if opState.InFlightConfig != nil {
 				applied := *opState.InFlightConfig
@@ -940,7 +943,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 					opState.State = StateNotStarted
 					opState.LastAttempt = time.Now().Format(time.RFC3339)
 					recordServiceParked(parkReasonTerminalError)
-					recordServiceOperationRetries("update", opState.Config.IsInbound, opState.RetryCount)
+					recordServiceOperationRetries("update", opState.Config.IsInbound, inFlightRetries)
 					dt.logger.Error(err, "Parked service after a non-retryable update error; it will not be retried until the Service spec changes", "service", serviceName)
 					parked = &serviceParkNotice{serviceName: serviceName, operation: "update", err: err}
 					dt.checkInitializationCompleteLocked()
@@ -1018,6 +1021,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 				opState.LastAppliedConfig = nil
 				opState.RetainedBackendPorts = nil
 				opState.NSGPrepared = false
+				opState.IsOrphan = false
 				opState.RecreateAfterDeletion = false
 				opState.LastAttempt = time.Now().Format(time.RFC3339)
 				delete(dt.pendingServiceDeletions, serviceName)
@@ -1088,7 +1092,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 
 			dt.logger.V(2).Info("Created service", "service", serviceName)
 			recordServiceOperation("create", opState.Config.IsInbound, startTime, nil, "", opState.IsOrphan)
-			recordServiceOperationRetries("create", opState.Config.IsInbound, opState.RetryCount)
+			recordServiceOperationRetries("create", opState.Config.IsInbound, inFlightRetries)
 			opState.State = StateCreated
 			opState.RetryCount = 0
 			opState.CreationRejected = false
@@ -1153,7 +1157,7 @@ func (dt *DiffTracker) OnServiceCreationComplete(serviceName string, success boo
 					opState.State = StateNotStarted
 					opState.LastAttempt = time.Now().Format(time.RFC3339)
 					recordServiceParked(parkReasonTerminalError)
-					recordServiceOperationRetries("create", opState.Config.IsInbound, opState.RetryCount)
+					recordServiceOperationRetries("create", opState.Config.IsInbound, inFlightRetries)
 					dt.logger.Error(err, "Parked service after a non-retryable creation error; it will not be retried until the Service spec changes", "service", serviceName)
 					parked = &serviceParkNotice{serviceName: serviceName, operation: "creation", err: err}
 					dt.checkInitializationCompleteLocked()
@@ -1895,6 +1899,7 @@ func (dt *DiffTracker) markOutboundServiceForDeletionLocked(serviceName string) 
 		}
 		if opState.State == StateCreated || opState.State == StateUpdateInProgress {
 			resetRetryStateLocked(opState)
+			opState.CreatedAt = time.Now()
 			opState.EgressConfigDirty = false
 		}
 		opState.State = StateDeletionPending

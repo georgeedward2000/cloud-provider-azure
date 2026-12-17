@@ -259,16 +259,16 @@ func TestEgressVoteCountersLifecycle(t *testing.T) {
 	assert.Equal(t, map[egressConfig]int{c20: 1}, votes.byIdentity["shipping"].configurations)
 	a.UID, a.Config = "a-replacement", c20
 	votes.set("ns/a", a)
-	_, changed = votes.remove("ns/a", "a")
-	assert.False(t, changed, "a stale deletion cannot remove a replacement's vote")
 	assert.Equal(t, 2, group.pods)
 	assert.Equal(t, map[egressConfig]int{c12: 1, c20: 1}, group.configurations)
-	_, changed = votes.remove("ns/a", a.UID)
+	_, changed = votes.set("ns/a", egressPodVote{})
 	assert.True(t, changed)
 	assert.Equal(t, map[egressConfig]int{c12: 1}, group.configurations)
-	votes.remove("ns/b", b.UID)
+	_, changed = votes.set("ns/a", egressPodVote{})
+	assert.False(t, changed, "a repeated removal must not change the counters")
+	votes.set("ns/b", egressPodVote{})
 	assert.NotContains(t, votes.byIdentity, "payments")
-	votes.remove("ns/c", c.UID)
+	votes.set("ns/c", egressPodVote{})
 	assert.Nil(t, votes.byPod, "empty trackers must release their map storage")
 	assert.Nil(t, votes.byIdentity)
 	config, err = votes.agreed("payments")
@@ -321,12 +321,7 @@ func FuzzEgressVoteCounters(f *testing.F) {
 				}
 				votes.set(key, vote)
 				want[key] = vote
-			case 2:
-				votes.remove(key, uid)
-				if current, ok := want[key]; ok && current.UID == uid {
-					delete(want, key)
-				}
-			case 3:
+			case 2, 3:
 				votes.set(key, egressPodVote{})
 				delete(want, key)
 			}
@@ -396,20 +391,23 @@ func BenchmarkEgressVoteCounters(b *testing.B) {
 
 type egressIdleTestInformer struct {
 	cache.SharedIndexInformer
+	store  cache.Store
 	synced bool
 }
 
-func (i *egressIdleTestInformer) HasSynced() bool { return i.synced }
+func (i *egressIdleTestInformer) GetStore() cache.Store { return i.store }
+func (i *egressIdleTestInformer) HasSynced() bool       { return i.synced }
 
 func newEgressIdleTestInformer(t *testing.T, pods ...*v1.Pod) *egressIdleTestInformer {
 	t.Helper()
-	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, &v1.Pod{}, 0, nil)
+	informer := cache.NewSharedIndexInformer(nil, &v1.Pod{}, 0, cache.Indexers{egressGatewayIndex: egressGatewayIndexFunc})
+	store := informer.GetStore()
 	for _, pod := range pods {
-		if err := informer.GetStore().Add(pod); err != nil {
+		if err := store.Add(pod); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return &egressIdleTestInformer{SharedIndexInformer: informer, synced: true}
+	return &egressIdleTestInformer{SharedIndexInformer: informer, store: store, synced: true}
 }
 
 func seedEgressIdleTestVotes(t *testing.T, dt *DiffTracker) {
@@ -472,9 +470,7 @@ func TestEgressIdleMembers(t *testing.T) {
 			dt := newTestDiffTracker()
 			dt.egressPodInformer = newEgressIdleTestInformer(t, pod, egressIdleTestPod("foreign", "another", "30"))
 			seedEgressIdleTestVotes(t, dt)
-			dt.pendingPods[serviceName] = []PendingPodUpdate{{PodKey: "test/member", PodUID: string(pod.UID),
-				Location: "10.0.0.1", Address: "10.0.0.2"}}
-			members, err := dt.egressConfigMembers(serviceName)
+			members, err := dt.currentEgressVotersLocked(serviceName, true)
 			assert.NoError(t, err)
 			if test.want {
 				assert.Len(t, members, 1)
@@ -516,6 +512,52 @@ func TestEgressVoteUsesCanonicalServiceName(t *testing.T) {
 	}
 }
 
+func TestEgressVotersUseGatewayIndex(t *testing.T) {
+	name := outboundServiceName("payments-natgw")
+	first := egressIdleTestPod("member", "Payments-NATGW", "12")
+	other := egressIdleTestPod("member", "shipping", "20")
+	other.Namespace, other.UID = "team-b", "other"
+	informer := newEgressIdleTestInformer(t, first, other)
+	dt := newTestDiffTracker()
+	dt.egressPodInformer = informer
+	seedEgressIdleTestVotes(t, dt)
+	store := informer.GetStore()
+	informer.store = &cache.FakeCustomStore{ListFunc: func() []any {
+		t.Error("checking one gateway must not list the entire pod store")
+		return nil
+	}}
+	members, err := dt.currentEgressVotersLocked(name, true)
+	assert.NoError(t, err)
+	assert.Equal(t, []*v1.Pod{first}, members)
+
+	moved := other.DeepCopy()
+	moved.Labels[consts.PodLabelServiceEgressGateway] = "payments-natgw"
+	assert.NoError(t, store.Update(moved))
+	_, err = dt.currentEgressVotersLocked(name, false)
+	assert.Error(t, err, "the cache already includes a voter whose callback has not run")
+
+	informer.store = store
+	dt.observeEgressConfigPod(moved, false)
+	members, err = dt.currentEgressVotersLocked(name, true)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []*v1.Pod{first, moved}, members)
+	_, err = dt.egressVotes.agreed(name)
+	assert.ErrorIs(t, err, errEgressConfigConflict)
+}
+
+func TestEgressVotersRequireGatewayIndex(t *testing.T) {
+	name := outboundServiceName("payments")
+	pod := egressIdleTestPod("member", "payments", "12")
+	unindexed := cache.NewSharedIndexInformer(nil, &v1.Pod{}, 0, cache.Indexers{})
+	assert.NoError(t, unindexed.GetStore().Add(pod))
+	dt := newTestDiffTracker()
+	dt.egressPodInformer = &egressIdleTestInformer{SharedIndexInformer: unindexed, store: unindexed.GetStore(), synced: true}
+	seedEgressIdleTestVotes(t, dt)
+	members, err := dt.currentEgressVotersLocked(name, true)
+	assert.Error(t, err)
+	assert.Empty(t, members)
+}
+
 func TestEgressIdleMembersFollowCacheReplacementAndDeletion(t *testing.T) {
 	serviceName := outboundServiceName("payments")
 	pod := egressIdleTestPod("member", "payments", "12")
@@ -523,14 +565,16 @@ func TestEgressIdleMembersFollowCacheReplacementAndDeletion(t *testing.T) {
 	dt := newTestDiffTracker()
 	dt.egressPodInformer = informer
 	seedEgressIdleTestVotes(t, dt)
-	dt.pendingPods[serviceName] = []PendingPodUpdate{{PodKey: "test/member", PodUID: string(pod.UID),
-		Location: pod.Status.HostIP, Address: pod.Status.PodIP}}
 	replacement := pod.DeepCopy()
 	replacement.UID = "replacement"
 	replacement.Annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout] = "30"
 	assert.NoError(t, informer.GetStore().Update(replacement))
-	dt.observeEgressConfigPod(replacement, false)
-	members, err := dt.egressConfigMembers(serviceName)
+	members, err := dt.currentEgressVotersLocked(serviceName, true)
+	assert.Error(t, err, "the replacement has not voted yet")
+	assert.Empty(t, members)
+	dt.observeEgressConfigPod(pod, false) // Late delete for the previous UID.
+	assert.Equal(t, replacement.UID, dt.egressVotes.byPod["test/member"].UID)
+	members, err = dt.currentEgressVotersLocked(serviceName, true)
 	assert.NoError(t, err)
 	assert.Len(t, members, 1)
 	assert.Equal(t, replacement.UID, members[0].UID)
@@ -539,9 +583,59 @@ func TestEgressIdleMembersFollowCacheReplacementAndDeletion(t *testing.T) {
 	assert.Equal(t, int32(30), config.IdleTimeoutMinutes)
 	assert.NoError(t, informer.GetStore().Delete(replacement))
 	dt.observeEgressConfigPod(replacement, false)
-	members, err = dt.egressConfigMembers(serviceName)
+	members, err = dt.currentEgressVotersLocked(serviceName, true)
 	assert.NoError(t, err)
 	assert.Empty(t, members)
+	assert.Empty(t, dt.egressVotes.byPod)
+	assert.Empty(t, dt.egressVotes.byIdentity)
+}
+
+func TestEgressVotesWhenReplacementLeavesBeforeNotification(t *testing.T) {
+	serviceName := outboundServiceName("payments")
+	for _, state := range []string{"absent", "ineligible", "lookup error"} {
+		t.Run(state, func(t *testing.T) {
+			old := egressIdleTestPod("member", "payments", "12")
+			other := egressIdleTestPod("other", "payments", "20")
+			other.Status.PodIP, other.Status.PodIPs = "10.0.0.3", []v1.PodIP{{IP: "10.0.0.3"}}
+			informer := newEgressIdleTestInformer(t, old, other)
+			dt := newTestDiffTracker()
+			dt.egressPodInformer = informer
+			dt.NRPResources.NATGateways.Insert(serviceName)
+			seedEgressIdleTestVotes(t, dt)
+
+			// The store can advance past both the replacement and its departure before either callback.
+			replacement := old.DeepCopy()
+			replacement.UID = "replacement"
+			assert.NoError(t, informer.GetStore().Update(replacement))
+			switch state {
+			case "absent":
+				assert.NoError(t, informer.GetStore().Delete(replacement))
+			case "ineligible":
+				inactive := replacement.DeepCopy()
+				inactive.Status.Phase = v1.PodSucceeded
+				assert.NoError(t, informer.GetStore().Update(inactive))
+			case "lookup error":
+				informer.store = &cache.FakeCustomStore{GetByKeyFunc: func(string) (any, bool, error) {
+					return nil, false, errors.New("cache unavailable")
+				}}
+			}
+			dt.observeEgressConfigPod(replacement, false)
+			dt.observeEgressConfigPod(replacement, false)
+
+			config, err := dt.egressVotes.agreed(serviceName)
+			if state == "lookup error" {
+				assert.ErrorIs(t, err, errEgressConfigConflict)
+				assert.Equal(t, old.UID, dt.egressVotes.byPod["test/member"].UID)
+				assert.Empty(t, dt.serviceUpdaterTrigger)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, int32(20), config.IdleTimeoutMinutes)
+			assert.NotContains(t, dt.egressVotes.byPod, "test/member")
+			assert.Len(t, dt.egressVotes.byPod, 1)
+			assert.Len(t, dt.serviceUpdaterTrigger, 1)
+		})
+	}
 }
 
 func TestEgressVoteCacheCoherence(t *testing.T) {
@@ -587,7 +681,7 @@ func TestEgressVoteCacheCoherence(t *testing.T) {
 				assert.NoError(t, informer.GetStore().Update(current))
 			}
 			dt.mu.Lock()
-			err := dt.validateEgressVotesLocked(serviceName)
+			_, err := dt.currentEgressVotersLocked(serviceName, false)
 			agreed, voteErr := dt.egressVotes.agreed(serviceName)
 			dt.mu.Unlock()
 			assert.Equal(t, test.wantError, err != nil, "coherence error: %v", err)
@@ -624,14 +718,68 @@ func TestEgressVoteDefaultAnnotationOnBYOIsReportedWithoutChangingCounts(t *test
 	}
 }
 
+func TestEgressVoteDefersBYOWarningDuringDeletion(t *testing.T) {
+	name := outboundServiceName("payments")
+	binding := byoNATGatewayARMID("payments")
+	for _, tc := range []struct {
+		name    string
+		state   ResourceState
+		timeout string
+	}{
+		{"revived BYO", StateDeletionPending, "12"},
+		{"managed replacement", StateDeletionInProgress, "12"},
+		{"invalid replacement", StateDeletionInProgress, "121"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newOutboundDiffTracker(name, newOutboundMocks(gomock.NewController(t)), nil)
+			dt.pendingServiceOps[name].State = tc.state
+			dt.setBYONATGatewayID(name, binding)
+			dt.egressPodInformer = newEgressIdleTestInformer(t)
+			seedEgressIdleTestVotes(t, dt)
+			recorder := record.NewFakeRecorder(4)
+			dt.SetEventRecorder(recorder)
+
+			pod := egressIdleTestPod("next", "payments", tc.timeout)
+			assert.NoError(t, dt.egressPodInformer.GetStore().Add(pod))
+			dt.observeEgressConfigPod(pod, false)
+			assert.Equal(t, binding, dt.byoNATGatewayID(name), "cleanup still needs the old binding")
+			config, err := dt.egressVotes.agreed(name)
+			if tc.timeout == "121" {
+				assert.ErrorIs(t, err, errInvalidEgressVotes)
+				if assert.Len(t, recorder.Events, 1) {
+					assert.Contains(t, <-recorder.Events, "must be an integer from 4 to 120")
+				}
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, int32(12), config.IdleTimeoutMinutes)
+			assert.Empty(t, recorder.Events, "the old binding does not decide the replacement's gateway")
+
+			dt.AddPodWithUID(name, "test/next", string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
+			if tc.state == StateDeletionPending {
+				assert.NoError(t, dt.reconcileEgressConfig(context.Background(), name))
+				if assert.Len(t, recorder.Events, 1) {
+					assert.Contains(t, <-recorder.Events, errBYOEgressConfig.Error())
+				}
+			} else {
+				dt.OnServiceCreationComplete(name, true, nil)
+				assert.Empty(t, dt.byoNATGatewayID(name))
+				assert.Equal(t, StateNotStarted, dt.pendingServiceOps[name].State)
+				assert.Empty(t, recorder.Events)
+			}
+		})
+	}
+}
+
 func TestEgressIdleUpdateRetryBudgetDoesNotBlockDeletion(t *testing.T) {
 	serviceName := outboundServiceName("payments")
 	for _, state := range []ResourceState{StateCreated, StateUpdateInProgress, StateDeletionPending, StateDeletionInProgress} {
 		t.Run(fmt.Sprint(state), func(t *testing.T) {
 			dt := newTestDiffTracker()
+			queuedAt := time.Now().Add(-time.Hour)
 			next := time.Now().Add(time.Hour)
 			op := &ServiceOperationState{
-				ServiceName: serviceName, Config: NewOutboundServiceConfig(serviceName, nil), State: state,
+				ServiceName: serviceName, Config: NewOutboundServiceConfig(serviceName, nil), State: state, CreatedAt: queuedAt,
 				RetryCount: maxServiceRetries, RetriesExhausted: true, NextRetryAt: next,
 			}
 			dt.pendingServiceOps[serviceName] = op
@@ -646,6 +794,7 @@ func TestEgressIdleUpdateRetryBudgetDoesNotBlockDeletion(t *testing.T) {
 				assert.Equal(t, maxServiceRetries, op.RetryCount, "an attempted delete must not be mistaken for a revivable service")
 				assert.True(t, op.RetriesExhausted)
 				assert.Equal(t, next, op.NextRetryAt)
+				assert.Equal(t, queuedAt, op.CreatedAt, "repeated cleanup must preserve the original deletion age")
 			}
 		})
 	}

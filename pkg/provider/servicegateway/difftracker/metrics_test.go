@@ -234,6 +234,60 @@ func TestUpdatePendingOperationOldestAgeMetric_IncludesUpdateInProgress(t *testi
 	assert.Greater(t, v, 3000.0, "the update_in_progress oldest-age series must be emitted")
 }
 
+func TestEgressUpdateAgeStartsAtEnqueue(t *testing.T) {
+	RegisterMetrics()
+	dt := newTestDiffTracker()
+	name := outboundServiceName("payments")
+	pod := egressIdleTestPod("member", "payments", "12")
+	dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
+	seedEgressIdleTestVotes(t, dt)
+	op := &ServiceOperationState{
+		ServiceName: name,
+		Config:      NewOutboundServiceConfig(name, nil),
+		State:       StateCreated,
+		CreatedAt:   time.Now().Add(-24 * time.Hour),
+	}
+	dt.pendingServiceOps[name] = op
+
+	before := time.Now()
+	dt.queueEgressConfig(name)
+	assert.Equal(t, StateUpdateInProgress, op.State)
+	queuedAt := op.CreatedAt
+	dt.OnServiceCreationComplete(name, false, errors.New("transient NAT read failure"))
+	age, err := testutil.GetGaugeMetricValue(pendingOperationOldestAgeSeconds.WithLabelValues("update_in_progress", "outbound"))
+	assert.NoError(t, err)
+	assert.LessOrEqual(t, age, time.Since(before).Seconds(), "the update must not inherit the service's age")
+
+	dt.observeEgressConfigPod(pod, true)
+	assert.Equal(t, queuedAt, op.CreatedAt, "retry and resync must preserve the first enqueue time")
+}
+
+func TestEgressDeletionAgeStartsAtLastPodRemoval(t *testing.T) {
+	RegisterMetrics()
+	name := outboundServiceName("payments")
+	for _, state := range []ResourceState{StateCreated, StateUpdateInProgress} {
+		t.Run(resourceStateToString(state), func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.NRPResources.NATGateways.Insert(name)
+			dt.pendingServiceOps[name] = &ServiceOperationState{
+				ServiceName: name, Config: NewOutboundServiceConfig(name, nil),
+				State: state, CreatedAt: time.Now().Add(-time.Hour),
+			}
+			pod := egressIdleTestPod("member", "payments", "12")
+			dt.AddPodWithUID(name, pod.Namespace+"/"+pod.Name, string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
+
+			before := time.Now()
+			result := dt.DeletePod(name, pod.Status.HostIP, []string{pod.Status.PodIP}, pod.Namespace, pod.Name, string(pod.UID))
+			assert.True(t, result.IsLastPod)
+			assert.Equal(t, StateDeletionPending, dt.pendingServiceOps[name].State)
+			updatePendingOperationOldestAgeMetric(dt)
+			age, err := testutil.GetGaugeMetricValue(pendingOperationOldestAgeSeconds.WithLabelValues("deletion_pending", "outbound"))
+			assert.NoError(t, err)
+			assert.LessOrEqual(t, age, time.Since(before).Seconds(), "deletion must not inherit the previous operation's age")
+		})
+	}
+}
+
 // TestOnServiceCreationComplete_PreEmptRecordsCompletedInFlightOperation verifies the preempt branch:
 // when a delete arrived while a create/update was in flight, OnServiceCreationComplete routes the
 // completed in-flight operation to the deletion flow and records that create/update exactly once
@@ -370,6 +424,31 @@ func TestOnServiceCreationComplete_OrphanDeleteSuccessCountsOrphanCleanup(t *tes
 		"a successful orphan deletion counts exactly one orphaned_resources_cleaned_total")
 }
 
+func TestOnServiceCreationComplete_OrphanRecreationMetrics(t *testing.T) {
+	RegisterMetrics()
+	serviceOperationTotal.Reset()
+	dt := newTestDiffTracker()
+	name := inboundServiceName("payments")
+	dt.DeleteService(name, true, true)
+	assert.NoError(t, dt.UpdateService(NewInboundServiceConfig(name, makeInboundConfig(80))))
+	dt.OnServiceCreationComplete(name, true, nil)
+
+	op := dt.pendingServiceOps[name]
+	if !assert.NotNil(t, op) {
+		return
+	}
+	assert.Equal(t, StateNotStarted, op.State)
+	op.State = StateCreationInProgress
+	dt.OnServiceCreationComplete(name, true, nil)
+
+	deleted, err := testutil.GetCounterMetricValue(serviceOperationTotal.WithLabelValues("delete", "inbound", "success", "", "true"))
+	assert.NoError(t, err)
+	assert.Equal(t, 1.0, deleted)
+	created, err := testutil.GetCounterMetricValue(serviceOperationTotal.WithLabelValues("create", "inbound", "success", "", "false"))
+	assert.NoError(t, err)
+	assert.Equal(t, 1.0, created)
+}
+
 // TestRecordServiceParked_CountsByReason pins that a parked service operation is observable.
 //
 // A parked operation has stopped making progress: EnsureLoadBalancer has already returned nil, so
@@ -444,6 +523,50 @@ func TestServiceOperationRetries_ObservedOncePerOperation(t *testing.T) {
 	sum, err = testutil.GetHistogramMetricValue(observer)
 	assert.NoError(t, err)
 	assert.Equal(t, 2.0, sum, "a first-attempt success contributes 0 retries")
+}
+
+func TestServiceOperationRetries_AfterSpecChange(t *testing.T) {
+	RegisterMetrics()
+	for _, tc := range []struct {
+		operation string
+		state     ResourceState
+	}{
+		{"create", StateCreationInProgress},
+		{"update", StateUpdateInProgress},
+	} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/terminal=%t", tc.operation, terminal), func(t *testing.T) {
+				serviceOperationRetries.Reset()
+				dt := newTestDiffTracker()
+				name := inboundServiceName("retry")
+				original := NewInboundServiceConfig(name, makeInboundConfig(80))
+				op := &ServiceOperationState{
+					ServiceName: name, Config: original, State: tc.state, RetryCount: 2,
+					InFlightConfig: &original, InFlightState: tc.state, InFlightRetryCount: 2,
+				}
+				dt.pendingServiceOps[name] = op
+				assert.NoError(t, dt.UpdateService(NewInboundServiceConfig(name, makeInboundConfig(443))))
+				assert.Zero(t, op.RetryCount)
+				if terminal {
+					// A terminal error parks only if the attempted spec is current again.
+					assert.NoError(t, dt.UpdateService(original))
+					dt.OnServiceCreationComplete(name, false, newTerminalError(errors.New("invalid service config")))
+					assert.True(t, op.CreationFailedTerminal)
+				} else {
+					dt.OnServiceCreationComplete(name, true, nil)
+					assert.Equal(t, StateUpdateInProgress, op.State)
+				}
+
+				observer := serviceOperationRetries.WithLabelValues(tc.operation, "inbound")
+				count, err := testutil.GetHistogramMetricCount(observer)
+				assert.NoError(t, err)
+				assert.Equal(t, uint64(1), count)
+				sum, err := testutil.GetHistogramMetricValue(observer)
+				assert.NoError(t, err)
+				assert.Equal(t, 2.0, sum)
+			})
+		}
+	}
 }
 
 // TestOnServiceCreationComplete_RefreshesPendingDeletionsGauge pins that the completion callback
