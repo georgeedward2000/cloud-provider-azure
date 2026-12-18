@@ -22,9 +22,42 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/client-go/kubernetes/fake"
 
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
 )
+
+func TestOutboundPublicationAfterResolution(t *testing.T) {
+	const service, host = "payments-natgw", "10.0.0.1"
+	label := "payments"
+	for _, alive := range []bool{true, false} {
+		t.Run(fmt.Sprintf("active=%t", alive), func(t *testing.T) {
+			ctx := context.Background()
+			pod := unlabelledFinalizerPod(&label, "uid", "10.244.0.7")
+			current := pod.DeepCopy()
+			if !alive {
+				current.Labels = nil
+			}
+			dt := newTestDiffTracker()
+			dt.kubeClient = fake.NewSimpleClientset(current)
+			dt.NRPResources.NATGateways.Insert(service)
+			dt.AddPodWithUID(service, "ns/p", "uid", host, pod.Status.PodIP)
+			dt.AddPodWithUID(service, "ns/peer", "peer", host, "10.244.0.9")
+			dt.enqueuePodResolution(ctx, pod)
+			drainTrigger(dt.locationsUpdaterTrigger)
+			diff := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			assert.NotContains(t, diff.Locations[host].Addresses, pod.Status.PodIP)
+			assert.True(t, diff.Locations[host].Addresses["10.244.0.9"].ServiceRef.Has(service))
+			dt.UpdateLocationsAddresses(diff)
+			dt.CheckPendingPodDeletions(ctx)
+			assert.NotEmpty(t, dt.locationsUpdaterTrigger)
+			dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			actual := dt.NRPResources.Locations[host].Addresses
+			assert.Equal(t, alive, actual[pod.Status.PodIP].Services.Has(service))
+			assert.True(t, actual["10.244.0.9"].Services.Has(service))
+		})
+	}
+}
 
 func BenchmarkLocationSync(b *testing.B) {
 	for _, count := range []int{100, 1000, 10000} {

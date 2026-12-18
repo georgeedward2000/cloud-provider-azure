@@ -64,6 +64,12 @@ func (s *ServiceUpdater) resolveBYONATGateway(ctx context.Context, identity, pod
 	if err != nil {
 		return nil, nil, err
 	}
+	if pod != nil {
+		pod, err = dt.reconcileSelectedEgressPod(ctx, identity, pod)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	reject := func(err error) (*armnetwork.NatGateway, *v1.Pod, error) {
 		dt.recordEgressEvent(pod, v1.EventTypeWarning, egressNATGatewayRejectedReason,
 			fmt.Sprintf("Egress identity %q cannot be used: %v.", identity, err))
@@ -78,7 +84,14 @@ func (s *ServiceUpdater) resolveBYONATGateway(ctx context.Context, identity, pod
 	if dt.isReservedOutboundService(identity) {
 		return reject(errNATGatewayNotOwned)
 	}
-	if linked := dt.byoNATGatewayID(identity); linked != "" {
+	linked, err := dt.recoverPendingBYOLink(ctx, identity, false)
+	if err != nil {
+		if isAccessDeniedOrLocked(err) {
+			return reject(err)
+		}
+		return nil, pod, err
+	}
+	if linked != "" {
 		// Keep a possibly linked gateway selected until cleanup, regardless of annotation edits.
 		natGateway, exists, err := dt.getNatGatewayByID(ctx, linked)
 		if err != nil {
@@ -96,7 +109,15 @@ func (s *ServiceUpdater) resolveBYONATGateway(ctx context.Context, identity, pod
 		resourceGroup = strings.TrimSpace(resourceGroup)
 	}
 	if !explicitBYO {
-		_, canManage, err := dt.clusterNATGatewayState(ctx, identity)
+		exists, canManage, err := dt.clusterNATGatewayState(ctx, identity)
+		// An owned gateway can predate this attempt. Deletion rechecks its tag and other users.
+		if exists && (canManage || err != nil) {
+			dt.mu.Lock()
+			if op := dt.pendingServiceOps[identity]; op != nil && !op.Config.IsInbound {
+				op.outboundProgress = outboundCleanupRequired
+			}
+			dt.mu.Unlock()
+		}
 		if err != nil {
 			return nil, pod, err
 		}
@@ -135,16 +156,125 @@ func (dt *DiffTracker) egressMemberPod(ctx context.Context, identity, podNS, pod
 			return pod, err
 		}
 	}
-	for _, key := range dt.egressPodKeysOf(identity) {
-		namespace, name, _ := strings.Cut(key, "/")
-		if name == "" || key == trigger {
+	owners := dt.egressPodOwners(identity)
+	seen := make(map[string]bool, len(owners))
+	seen[trigger] = true
+	for _, owner := range owners {
+		namespace, name, _ := strings.Cut(owner.key, "/")
+		if name == "" || seen[owner.key] {
 			continue
 		}
-		if pod, err := dt.readEgressMember(ctx, identity, namespace, name); pod != nil || err != nil {
-			return pod, err
+		pod, err := dt.readEgressMember(ctx, identity, namespace, name)
+		if err != nil {
+			return nil, err
 		}
+		if pod != nil {
+			// A survivor can create the gateway, but cannot validate the skipped owners.
+			dt.mu.Lock()
+			for _, skipped := range owners {
+				if seen[skipped.key] && dt.deferEgressOwnerLocked(identity, skipped) {
+					dt.triggerLocationsUpdater()
+				}
+			}
+			dt.mu.Unlock()
+			return pod, nil
+		}
+		seen[owner.key] = true
+	}
+	// Only a complete, successful lookup can establish absence. Recheck the observed
+	// UIDs under their pod guards, not new members that arrived during the reads.
+	for _, owner := range owners {
+		dt.recheckEgressOwner(ctx, owner, nil)
 	}
 	return nil, fmt.Errorf("%w: %q", errNoEgressMember, identity)
+}
+
+// The selection GET can see a replacement or an address change ahead of the informer.
+func (dt *DiffTracker) reconcileSelectedEgressPod(ctx context.Context, identity string, pod *v1.Pod) (*v1.Pod, error) {
+	key := pod.Namespace + "/" + pod.Name
+	addresses, hosts := PodEgressAddresses(pod), PodNodeLocationsByFamily(pod)
+	missing := make(map[egressAddress]struct{}, len(addresses))
+	for _, address := range addresses {
+		if location, ok := NodeLocationForAddress(hosts, address); ok {
+			missing[egressAddress{location, address}] = struct{}{}
+		}
+	}
+	var stale []egressPodOwner
+	check := func(ownerKey, uid, host, address string) {
+		if ownerKey != key || uid == "" {
+			return
+		}
+		location, ok := NodeLocationForAddress(hosts, address)
+		if uid != string(pod.UID) || !ok || location != host || !slices.Contains(addresses, address) {
+			stale = append(stale, egressPodOwner{key, uid})
+			return
+		}
+		delete(missing, egressAddress{host, address})
+	}
+	dt.mu.Lock()
+	for _, buffered := range dt.pendingPods[identity] {
+		check(buffered.PodKey, buffered.PodUID, buffered.Location, buffered.Address)
+	}
+	for slot, shared := range dt.K8sResources.sharedEgress {
+		for owner, name := range shared.owners {
+			if name == identity {
+				check(owner.key, owner.uid, slot.location, slot.address)
+			}
+		}
+	}
+	if _, seeded := dt.outboundIdentityPodRefCount.Load(identity); seeded {
+		for host, node := range dt.K8sResources.Nodes {
+			for address, tracked := range node.Pods {
+				if tracked.PublicOutboundIdentity == identity {
+					check(tracked.OutboundPodKey, tracked.OutboundPodUID, host, address)
+				}
+			}
+		}
+	}
+	// A startup LIST may be the only record of a BYO declaration until the informer
+	// starts. A crash after the link PUT must leave a recoverable cleanup claim.
+	_, byo := pod.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup]
+	needsRegistration := (len(missing) != 0 || byo && !hasPodFinalizer(pod)) && hasEgressLocation(pod)
+	if len(stale) == 0 && !needsRegistration {
+		dt.mu.Unlock()
+		return pod, nil
+	}
+	// Reserve before unlocking so a late address ACK cannot establish a serving owner.
+	guard, waiting := dt.beginPodRegistrationLocked(key, pod)
+	dt.mu.Unlock()
+	unlock, err := dt.waitForPodGuard(ctx, key, guard, waiting)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	current := dt.registerEgressPodGuarded(ctx, pod, nil, false)
+	if current != nil && !hasPodFinalizer(current) {
+		if _, byo := current.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup]; byo {
+			return nil, fmt.Errorf("could not protect BYO pod %s for egress identity %q", key, identity)
+		}
+	}
+	if len(stale) == 0 {
+		if current == nil {
+			return nil, fmt.Errorf("could not confirm pod %s for egress identity %q", key, identity)
+		}
+		return current, nil
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	for _, owner := range slices.Compact(stale) {
+		if current == nil {
+			dt.deferEgressOwnerLocked(identity, owner)
+		} else if owner.uid != string(current.UID) {
+			// The guarded registration already proved this UID was replaced.
+			dt.cancelBufferedPodByKeyLocked(identity, key, owner.uid)
+			dt.removeLivePodsByKeyLocked(identity, key, owner.uid)
+		}
+	}
+	dt.triggerLocationsUpdater()
+	if current == nil {
+		return nil, fmt.Errorf("could not confirm pod %s for egress identity %q", key, identity)
+	}
+	return current, nil
 }
 
 func (dt *DiffTracker) readEgressMember(ctx context.Context, identity, namespace, name string) (*v1.Pod, error) {
@@ -163,35 +293,119 @@ func (dt *DiffTracker) readEgressMember(ctx context.Context, identity, namespace
 	return pod, nil
 }
 
-// egressPodKeysOf snapshots membership under dt.mu; callers read pods after releasing it.
-func (dt *DiffTracker) egressPodKeysOf(identity string) []string {
-	var pending, known []string
+// Snapshot owners before reading Kubernetes. A key may have more than one outstanding UID.
+func (dt *DiffTracker) egressPodOwners(identity string) []egressPodOwner {
+	var owners []egressPodOwner
 	dt.mu.Lock()
 	for _, p := range dt.pendingPods[identity] {
-		pending = append(pending, p.PodKey)
+		owners = append(owners, egressPodOwner{p.PodKey, p.PodUID})
+	}
+	n := len(owners)
+	for _, shared := range dt.K8sResources.sharedEgress {
+		for owner, name := range shared.owners {
+			if name == identity {
+				owners = append(owners, owner)
+			}
+		}
 	}
 	for _, node := range dt.K8sResources.Nodes {
 		for _, pod := range node.Pods {
 			if strings.EqualFold(pod.PublicOutboundIdentity, identity) {
-				known = append(known, pod.OutboundPodKey)
+				owners = append(owners, egressPodOwner{pod.OutboundPodKey, pod.OutboundPodUID})
 			}
 		}
 	}
 	dt.mu.Unlock()
-	slices.Sort(known)
-	seen := make(map[string]bool, len(pending)+len(known))
-	keys := make([]string, 0, len(pending)+len(known))
-	for _, key := range append(pending, known...) {
-		if !seen[key] {
-			seen[key] = true
-			keys = append(keys, key)
-		}
-	}
-	return keys
+	slices.SortFunc(owners[n:], func(a, b egressPodOwner) int { return strings.Compare(a.key, b.key) })
+	return slices.Compact(owners)
 }
 
-// recoverUnregisteredBYOLinks recovers cleanup targets declared by departed pods.
-// Registered identities retain their recorded target; live members retain their gateway.
+func (dt *DiffTracker) declaredBYOLink(pod *v1.Pod, identity string) string {
+	group := strings.TrimSpace(pod.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup])
+	if group == "" || validateBYONATGatewayResourceGroup(group, dt.config) != "" {
+		return ""
+	}
+	name, kind, valid := serviceIdentity(identity)
+	if !valid || kind != Outbound {
+		return ""
+	}
+	return fmt.Sprintf(consts.NatGatewayIDTemplate, dt.config.networkResourceSubscriptionID(), group, name)
+}
+
+type startupBYOClaim struct {
+	service string
+	id      string
+}
+
+func (dt *DiffTracker) startupBYOLinkLocked(identity, id string) string {
+	if id == "" || dt.NRPResources.NATGateways.Has(identity) {
+		return ""
+	}
+	if selected := dt.byoNATGateways[identity]; strings.EqualFold(selected, id) {
+		return selected
+	}
+	for _, candidate := range dt.pendingBYOLinks[identity] {
+		if strings.EqualFold(candidate, id) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// Startup runs before the workers. Only keep hints for links we may have to recover.
+func (dt *DiffTracker) rememberStartupBYOOwner(identity string, pod *v1.Pod) {
+	id := dt.startupBYOLinkLocked(identity, dt.declaredBYOLink(pod, identity))
+	if pod.UID == "" || id == "" {
+		return
+	}
+	if dt.startupBYOOwners == nil {
+		dt.startupBYOOwners = make(map[string]map[egressPodOwner]string)
+	}
+	if dt.startupBYOOwners[identity] == nil {
+		dt.startupBYOOwners[identity] = make(map[egressPodOwner]string)
+	}
+	owner := egressPodOwner{pod.Namespace + "/" + pod.Name, string(pod.UID)}
+	dt.startupBYOOwners[identity][owner] = id
+}
+
+func (dt *DiffTracker) forgetStartupBYOOwner(pod *v1.Pod) {
+	if pod.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup] == "" {
+		return
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	delete(dt.startupBYOOwners[podEgressGatewayName(pod)], egressPodOwner{pod.Namespace + "/" + pod.Name, string(pod.UID)})
+}
+
+// Only a finalized, current Pod declaring the same target can take over recovery.
+func (dt *DiffTracker) hasProtectedBYOPeer(ctx context.Context, claim *startupBYOClaim, uid string) bool {
+	// Try at most one alternate if the first observation is stale or unavailable.
+	var peers [2]egressPodOwner
+	n := 0
+	dt.mu.Lock()
+	for owner, id := range dt.startupBYOOwners[claim.service] {
+		if owner.uid != uid && strings.EqualFold(id, claim.id) {
+			peers[n] = owner
+			n++
+			if n == len(peers) {
+				break
+			}
+		}
+	}
+	dt.mu.Unlock()
+	for _, owner := range peers[:n] {
+		namespace, name, _ := strings.Cut(owner.key, "/")
+		peer, err := dt.readEgressMember(ctx, claim.service, namespace, name)
+		if err == nil && peer != nil && string(peer.UID) == owner.uid && hasPodFinalizer(peer) &&
+			strings.EqualFold(dt.declaredBYOLink(peer, claim.service), claim.id) {
+			return true
+		}
+	}
+	return false
+}
+
+// Recover unregistered links before the first member GET can lose the last BYO declaration.
+// Only an identity without a live member is scheduled for deletion here.
 func (dt *DiffTracker) recoverUnregisteredBYOLinks(ctx context.Context, pods *v1.PodList) ([]string, error) {
 	if pods == nil {
 		return nil, nil
@@ -205,51 +419,144 @@ func (dt *DiffTracker) recoverUnregisteredBYOLinks(ctx context.Context, pods *v1
 	}
 
 	var recovered []string
+	checked := make(map[string]bool)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		identity := outboundServiceName(pod.Labels[consts.PodLabelServiceEgressGateway])
-		if identity == "" || active[identity] || !hasPodFinalizer(pod) ||
+		if identity == "" || active[identity] && !dt.K8sResources.Egresses.Has(identity) || !hasPodFinalizer(pod) ||
 			dt.NRPResources.NATGateways.Has(identity) || dt.isReservedOutboundService(identity) {
 			continue
 		}
-		resourceGroup, explicit := pod.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup]
-		resourceGroup = strings.TrimSpace(resourceGroup)
-		if !explicit || validateBYONATGatewayResourceGroup(resourceGroup, dt.config) != "" {
+		id := dt.declaredBYOLink(pod, identity)
+		if id == "" {
 			continue
 		}
-		name, kind, valid := serviceIdentity(identity)
-		if !valid || kind != Outbound {
-			continue
-		}
-		id := fmt.Sprintf(consts.NatGatewayIDTemplate, dt.config.networkResourceSubscriptionID(), resourceGroup, name)
+		key := strings.ToLower(id)
 		previous := dt.byoNATGatewayID(identity)
-		if strings.EqualFold(previous, id) {
+		if checked[key] || strings.EqualFold(previous, id) {
 			continue
 		}
-		gateway, exists, err := dt.getNatGatewayByID(ctx, id)
+		checked[key] = true
+		linked, err := dt.readBYOLink(ctx, id)
+		if linked && previous != "" {
+			err = fmt.Errorf("egress identity %q has conflicting unregistered BYO cleanup targets %q and %q", identity, previous, id)
+		}
 		if err != nil {
-			if isAccessDeniedOrLocked(err) {
+			if !active[identity] && isAccessDeniedOrLocked(err) {
 				dt.logger.Error(err, "Could not recover BYO cleanup target; remove any remaining link manually", "service", identity, "natGateway", id)
 				continue
 			}
-			return nil, fmt.Errorf("reading unregistered BYO cleanup target %q: %w", id, err)
-		}
-		if !exists {
+			if !active[identity] || ctx.Err() != nil {
+				return nil, err
+			}
+			// Only active identities have a create worker to retry discovery.
+			if dt.pendingBYOLinks == nil {
+				dt.pendingBYOLinks = make(map[string][]string)
+			}
+			dt.pendingBYOLinks[identity] = append(dt.pendingBYOLinks[identity], id)
+			dt.logger.V(4).Info("Deferred BYO link recovery to the service worker", "service", identity, "err", err)
 			continue
 		}
-		if gateway.Properties == nil {
-			return nil, fmt.Errorf("NAT Gateway %q was read without its properties; cleanup link state is unknown", id)
-		}
-		if !strings.EqualFold(natGatewayServiceGatewayID(gateway), dt.config.ServiceGatewayResourceID()) {
+		if !linked {
 			continue
-		}
-		if previous != "" {
-			return nil, fmt.Errorf("egress identity %q has conflicting unregistered BYO cleanup targets %q and %q", identity, previous, id)
 		}
 		dt.setBYONATGatewayID(identity, id)
-		recovered = append(recovered, identity)
+		if !active[identity] {
+			recovered = append(recovered, identity)
+		}
+	}
+	// Recheck all competing links together: a previously linked candidate may detach during backoff.
+	for identity, ids := range dt.pendingBYOLinks {
+		if selected := dt.byoNATGatewayID(identity); selected != "" {
+			dt.pendingBYOLinks[identity] = append(ids, selected)
+			dt.setBYONATGatewayID(identity, "")
+		}
 	}
 	return recovered, nil
+}
+
+func (dt *DiffTracker) readBYOLink(ctx context.Context, id string) (bool, error) {
+	gateway, exists, err := dt.getNatGatewayByID(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("reading unregistered BYO cleanup target %q: %w", id, err)
+	}
+	if !exists {
+		return false, nil
+	}
+	if gateway == nil || gateway.Properties == nil {
+		return false, fmt.Errorf("NAT Gateway %q was read without its properties; cleanup link state is unknown", id)
+	}
+	if !strings.EqualFold(derefString(gateway.ID), id) {
+		return false, fmt.Errorf("NAT Gateway %q returned a missing or mismatched resource ID", id)
+	}
+	if ref := gateway.Properties.ServiceGateway; ref != nil && !azcore.IsNullValue(ref) && strings.TrimSpace(derefString(ref.ID)) == "" {
+		return false, fmt.Errorf("NAT Gateway %q returned a Service Gateway reference without an ID", id)
+	}
+	return strings.EqualFold(natGatewayServiceGatewayID(gateway), dt.config.ServiceGatewayResourceID()), nil
+}
+
+// Startup has finished recording candidates. Only one service worker can resolve this identity.
+func (dt *DiffTracker) recoverPendingBYOLink(ctx context.Context, identity string, deleting bool) (string, error) {
+	identity = strings.ToLower(identity)
+	dt.mu.Lock()
+	pending, selected := dt.pendingBYOLinks[identity], dt.byoNATGateways[identity]
+	dt.mu.Unlock()
+	if len(pending) == 0 {
+		return selected, nil
+	}
+	var denied []string
+	for _, id := range pending {
+		linked, err := dt.readBYOLink(ctx, id)
+		if err != nil {
+			if deleting && isAccessDeniedOrLocked(err) {
+				dt.logger.Error(err, "Could not recover BYO cleanup target; remove any remaining link manually", "service", identity, "natGateway", id)
+				denied = append(denied, id)
+				continue
+			}
+			return "", err
+		}
+		if linked {
+			if selected != "" && !strings.EqualFold(selected, id) {
+				return "", fmt.Errorf("egress identity %q has conflicting unregistered BYO cleanup targets %q and %q", identity, selected, id)
+			}
+			selected = id
+		}
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if selected != "" {
+		if dt.byoNATGateways == nil {
+			dt.byoNATGateways = make(map[string]string)
+		}
+		dt.byoNATGateways[identity] = selected
+	} else if op := dt.pendingServiceOps[identity]; deleting && op != nil && !op.IsOrphan &&
+		op.outboundProgress != outboundCleanupRequired && !dt.NRPResources.NATGateways.Has(identity) {
+		op.outboundProgress = outboundFinalizersOnly
+	}
+	if len(denied) != 0 {
+		// Manual cleanup permits finalizer release, not managed fallback on recreation.
+		dt.pendingBYOLinks[identity] = denied
+	} else {
+		delete(dt.pendingBYOLinks, identity)
+	}
+	if len(dt.pendingPodDeletions) != 0 {
+		dt.triggerLocationsUpdater()
+	}
+	return selected, nil
+}
+
+// A denied lookup can outlive deletion while a replacement ADD is still being confirmed.
+func (dt *DiffTracker) releaseUnclaimedBYOLinkLocked(service string) {
+	if service == "" || len(dt.pendingBYOLinks[service]) == 0 || dt.pendingServiceOps[service] != nil {
+		return
+	}
+	claimed := false
+	dt.forEachPendingRegistrationLocked(func(name string) {
+		claimed = claimed || name == service
+	})
+	if !claimed {
+		delete(dt.pendingBYOLinks, service)
+	}
 }
 
 func (dt *DiffTracker) recordEgressEvent(pod *v1.Pod, eventType, reason, message string) {
@@ -294,6 +601,9 @@ func (s *ServiceUpdater) cleanupManagedOutboundResources(ctx context.Context, id
 	dt := s.diffTracker
 	exists, canManage, err := dt.unlinkNatGateway(ctx, dt.config.ServiceGatewayResourceName, identity, dt.config.ResourceGroup, identity)
 	if err != nil {
+		if !exists {
+			return egressLookupError{error: err}
+		}
 		return err
 	}
 	if !canManage {
@@ -303,7 +613,11 @@ func (s *ServiceUpdater) cleanupManagedOutboundResources(ctx context.Context, id
 	if exists {
 		return s.deleteManagedOutboundResources(ctx, identity, correlationID)
 	}
-	return s.deleteOwnedOutboundPublicIPs(ctx, identity, correlationID)
+	owned, err := s.deleteOwnedOutboundPublicIPs(ctx, identity, correlationID)
+	if err != nil && !owned {
+		return egressLookupError{error: err}
+	}
+	return err
 }
 
 // otherServiceUsing finds another service using the NAT Gateway.
@@ -417,6 +731,9 @@ func (dt *DiffTracker) setBYONATGatewayID(identity, natGatewayID string) bool {
 	identity = strings.ToLower(identity)
 	if natGatewayID == "" {
 		delete(dt.byoNATGateways, identity)
+		if len(dt.pendingPodDeletions) != 0 {
+			dt.triggerLocationsUpdater()
+		}
 		return false
 	}
 	fresh := dt.byoNATGateways[identity] == ""

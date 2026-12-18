@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -1085,6 +1086,272 @@ func TestReconcileEgressPodUpdate_LiveReRegistrationKeepsFinalizerAndReAdds(t *t
 	assert.NotContains(t, v4Pods, v6, "the IPv6 address must not be filed under the IPv4 node location")
 }
 
+func TestReconcileEgressPodUpdateUnverifiedReplacement(t *testing.T) {
+	const service = "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"withdrawn", "gone", "still live", "buffered", "repeated outage"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			old := newEgressPod("p", "ns", "payments", "node", "10.244.0.7", "10.0.0.1", v1.PodRunning)
+			old.UID = "old"
+			next := old.DeepCopy()
+			next.UID, next.Status.PodIP = "new", "10.244.0.8"
+			current := next.DeepCopy()
+			if mode != "still live" {
+				current.Labels = nil
+			}
+			kube := fake.NewSimpleClientset()
+			if mode != "gone" {
+				assert.NoError(t, kube.Tracker().Add(current))
+			}
+			reads := 0
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				if reads == 1 || mode == "repeated outage" && reads <= 3 {
+					return true, nil, apierrors.NewServiceUnavailable("read unavailable")
+				}
+				return false, nil, nil
+			})
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			if mode != "buffered" {
+				dt.NRPResources.NATGateways.Insert(service)
+			}
+			dt.AddPodWithUID(service, "ns/p", "old", old.Status.HostIP, old.Status.PodIP)
+			dt.reconcileEgressPodUpdate(old, next)
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations, "neither UID is confirmed")
+			for range 4 {
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			assert.False(t, dt.outboundAddressDesiredLocked(service, old.Status.PodIP))
+			assert.Equal(t, mode == "still live", dt.outboundAddressDesiredLocked(service, next.Status.PodIP))
+			switch mode {
+			case "still live":
+				assert.True(t, dt.GetSyncLocationsAddresses().Locations[next.Status.HostIP].Addresses[next.Status.PodIP].ServiceRef.Has(service))
+			case "buffered":
+				assert.False(t, dt.IsServiceTracked(service))
+			}
+		})
+	}
+}
+
+func TestReplacementPreservesPendingGateway(t *testing.T) {
+	const service = "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"during lookup", "during registration", "failed lookup", "failed registration", "old selection", "gone", "inactive", "unrelated"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			old := unlabelledFinalizerPod(ptr.To("old"), "old", "10.244.0.7")
+			old.Finalizers = nil
+			next := unlabelledFinalizerPod(ptr.To("payments"), "new", "10.244.0.8")
+			switch mode {
+			case "inactive":
+				next.Status.Phase = v1.PodSucceeded
+			case "unrelated":
+				next.Labels[consts.PodLabelServiceEgressGateway] = "another"
+			}
+			kube := fake.NewSimpleClientset(next)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert("old-natgw", service, "another-natgw")
+			if mode == "old selection" {
+				dt.NRPResources.NATGateways.Delete("old-natgw")
+			}
+			dt.AddPodWithUID("old-natgw", "ns/p", "old", old.Status.HostIP, old.Status.PodIP)
+			dt.AddPodWithUID(service, "ns/previous", "previous", old.Status.HostIP, "10.244.0.9")
+			dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+			dt.DeletePod(service, old.Status.HostIP, []string{"10.244.0.9"}, "ns", "previous", "previous")
+			drain := func() {
+				dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+				dt.CheckPendingServiceDeletions()
+			}
+			intercept := 1
+			if strings.HasSuffix(mode, "registration") {
+				intercept = 2
+			}
+			reads := 0
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.(k8stesting.GetAction).GetName() != next.Name {
+					return false, nil, nil
+				}
+				reads++
+				if reads != intercept {
+					return false, nil, nil
+				}
+				if strings.HasPrefix(mode, "during") {
+					drain()
+					assert.Equal(t, StateDeletionPending, dt.pendingServiceOps[service].State)
+					return false, nil, nil
+				}
+				return true, nil, apierrors.NewServiceUnavailable("replacement not yet confirmed")
+			})
+			dt.reconcileEgressPodUpdate(old, next)
+			if mode == "old selection" {
+				survivor := unlabelledFinalizerPod(ptr.To("old"), "survivor", "10.244.0.10")
+				survivor.Name = "survivor"
+				assert.NoError(t, kube.Tracker().Add(survivor))
+				dt.AddPodWithUID("old-natgw", "ns/survivor", "survivor", survivor.Status.HostIP, survivor.Status.PodIP)
+				selected, err := dt.egressMemberPod(ctx, "old-natgw", "ns", old.Name)
+				assert.NoError(t, err)
+				assert.Equal(t, survivor, selected)
+			}
+			drain()
+			if mode == "inactive" || mode == "unrelated" {
+				assert.Equal(t, StateDeletionInProgress, dt.pendingServiceOps[service].State)
+				return
+			}
+			if !strings.HasPrefix(mode, "during") {
+				assert.Equal(t, StateDeletionPending, dt.pendingServiceOps[service].State)
+				assert.False(t, dt.outboundAddressDesiredLocked(service, next.Status.PodIP))
+			}
+			if mode == "gone" {
+				assert.NoError(t, kube.CoreV1().Pods("ns").Delete(ctx, next.Name, metav1.DeleteOptions{}))
+			}
+			dt.CheckPendingPodDeletions(ctx)
+			drain()
+			if mode == "gone" {
+				assert.Equal(t, StateDeletionInProgress, dt.pendingServiceOps[service].State)
+				return
+			}
+			assert.Equal(t, StateCreated, dt.pendingServiceOps[service].State)
+			assert.Equal(t, "new", dt.K8sResources.Nodes[next.Status.HostIP].Pods[next.Status.PodIP].OutboundPodUID)
+			assert.True(t, dt.NRPResources.Locations[next.Status.HostIP].Addresses[next.Status.PodIP].Services.Has(service))
+			assert.False(t, dt.outboundAddressDesiredLocked("old-natgw", old.Status.PodIP))
+		})
+	}
+}
+
+func TestReconcileEgressPodUpdateAcrossPendingUIDs(t *testing.T) {
+	const service = "payments-natgw"
+	for _, mode := range []string{"active", "same address", "terminating", "completed", "unlabelled", "unrelated finalizer"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			old := unlabelledFinalizerPod(ptr.To("payments"), "old", "10.244.0.7")
+			next := unlabelledFinalizerPod(ptr.To("payments"), "next", "10.244.0.8")
+			dt := newTestDiffTracker()
+			dt.NRPResources.NATGateways.Insert(service, "older-natgw")
+			active := mode == "active" || mode == "same address"
+			if active {
+				dt.AddPodWithUID("older-natgw", "ns/p", "older", old.Status.HostIP, "10.244.0.6")
+				dt.DeletePod("older-natgw", old.Status.HostIP, []string{"10.244.0.6"}, "ns", "p", "older")
+				dt.AddPodWithUID(service, "ns/p", "old", old.Status.HostIP, old.Status.PodIP)
+				next.Finalizers = nil
+				if mode == "same address" {
+					next.Status = old.Status
+				}
+			} else {
+				if mode != "unrelated finalizer" {
+					dt.AddPodWithUID(service, "ns/p", "next", next.Status.HostIP, next.Status.PodIP)
+				}
+				switch mode {
+				case "terminating":
+					next.DeletionTimestamp = ptr.To(metav1.Now())
+				case "completed":
+					next.Status.Phase = v1.PodSucceeded
+				default:
+					next.Labels = nil
+				}
+			}
+			kube := fake.NewSimpleClientset(next)
+			dt.kubeClient = kube
+			dt.reconcileEgressPodUpdate(old, next)
+			dt.CheckPendingPodDeletions(ctx)
+			api := kube.CoreV1().Pods("ns")
+			current, err := api.Get(ctx, next.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.True(t, hasPodFinalizer(current))
+			if active {
+				assert.Equal(t, "next", dt.K8sResources.Nodes[next.Status.HostIP].Pods[next.Status.PodIP].OutboundPodUID)
+				assert.NotContains(t, dt.pendingServiceDeletions, service)
+				return
+			}
+			assert.False(t, dt.outboundAddressDesiredLocked(service, next.Status.PodIP))
+			if mode == "unrelated finalizer" {
+				assert.Empty(t, dt.pendingServiceDeletions)
+				return
+			}
+			assert.Contains(t, dt.pendingServiceDeletions, service)
+			if pending := dt.pendingPodDeletions["ns/p"].forUID("next"); assert.NotNil(t, pending) {
+				assert.True(t, pending.waitsForService(service))
+			}
+			assert.NoError(t, dt.RemoveLastPodFinalizers(ctx, service))
+			current, err = api.Get(ctx, next.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"example.com/keep"}, current.Finalizers)
+		})
+	}
+}
+
+func TestReconcileEgressPodUpdateUIDChange(t *testing.T) {
+	const service = "egress-a-natgw"
+	for _, mode := range []string{"buffered", "ready", "different address", "different identity", "inactive", "no addresses"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			old := newEgressPod("p", "ns", "egress-a", "node", "10.244.0.7", "10.0.0.1", v1.PodRunning)
+			old.UID = "old"
+			next := old.DeepCopy()
+			next.UID = "new"
+			switch mode {
+			case "different address":
+				next.Status.PodIP = "10.244.0.8"
+			case "different identity":
+				next.Labels[consts.PodLabelServiceEgressGateway] = "egress-b"
+			case "inactive":
+				next.Status.Phase = v1.PodSucceeded
+			case "no addresses":
+				next.Status.PodIP, next.Status.HostIP = "", ""
+			}
+			kube := fake.NewSimpleClientset(next)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			if mode == "ready" {
+				dt.NRPResources.NATGateways.Insert(service)
+			}
+			dt.AddPodWithUID(service, "ns/p", string(old.UID), old.Status.HostIP, old.Status.PodIP)
+			op := dt.pendingServiceOps[service]
+			dt.reconcileEgressPodUpdate(old, next)
+			if mode == "inactive" || mode == "no addresses" {
+				assert.False(t, dt.IsServiceTracked(service))
+				return
+			}
+			current, err := kube.CoreV1().Pods("ns").Get(ctx, next.Name, metav1.GetOptions{})
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.True(t, hasPodFinalizer(current))
+			if mode == "ready" {
+				assert.Equal(t, "new", dt.K8sResources.Nodes[next.Status.HostIP].Pods[next.Status.PodIP].OutboundPodUID)
+			} else {
+				target := podEgressGatewayName(next)
+				if target != service {
+					assert.False(t, dt.IsServiceTracked(service))
+				} else {
+					assert.Same(t, op, dt.pendingServiceOps[service], "keep the same pending creation")
+				}
+				if assert.Len(t, dt.pendingPods[target], 1) {
+					assert.Equal(t, "new", dt.pendingPods[target][0].PodUID)
+					assert.Equal(t, next.Status.PodIP, dt.pendingPods[target][0].Address)
+				}
+			}
+			assert.Empty(t, dt.pendingServiceDeletions)
+			current.Labels = nil
+			_, err = kube.CoreV1().Pods("ns").Update(ctx, current, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			dt.podInformerRemovePod(next)
+			assert.Empty(t, dt.pendingPods)
+			if mode == "ready" {
+				assert.Contains(t, dt.pendingServiceDeletions, service)
+			} else {
+				assert.Empty(t, dt.pendingServiceOps)
+			}
+		})
+	}
+}
+
 func TestReconcileEgressPodUpdate_SolePodIPReplacementKeepsNATGateway(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1499,6 +1766,1142 @@ func TestPodFinalizerCompletionSerializesLocationMove(t *testing.T) {
 			}
 			assert.Equal(t, StateCreated, dt.pendingServiceOps[b].State)
 			assert.Empty(t, dt.podFinalizerGuards)
+		})
+	}
+}
+
+func TestSharedEgressRegistrationRacingAcknowledgment(t *testing.T) {
+	const a, b, host = "alpha-natgw", "beta-natgw", "10.0.0.1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{
+		"before", "during GET", "during update", "failed GET", "after", "stale contender", "buffered", "third after failure",
+		"replacement", "replacement before", "replacement failed GET", "replacement failed registration",
+		"buffered move", "relabel after failure",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			second := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			second.Name, second.Finalizers = "q", nil
+			kube := fake.NewSimpleClientset(first, second)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b, "gamma-natgw")
+			switch mode {
+			case "buffered":
+				dt.NRPResources.NATGateways.Delete(a)
+			case "buffered move":
+				dt.NRPResources.NATGateways.Delete(b)
+			}
+			dt.podInformerAddPod(first)
+			attempt := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			assert.Equal(t, mode != "buffered", attempt.Locations[host].Addresses[host].ServiceRef.Has(a))
+			if mode == "buffered" {
+				dt.NRPResources.NATGateways.Insert(a)
+				dt.OnServiceCreationComplete(a, true, nil)
+				attempt = dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+				assert.True(t, attempt.Locations[host].Addresses[host].ServiceRef.Has(a))
+			}
+			ack := sync.OnceFunc(func() {
+				dt.UpdateLocationsAddresses(attempt)
+			})
+			switch mode {
+			case "before":
+				ack()
+			case "during update":
+				kube.PrependReactor("update", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					ack()
+					return false, nil, nil
+				})
+			case "during GET", "failed GET", "stale contender", "buffered", "third after failure", "buffered move", "relabel after failure":
+				var seen atomic.Bool
+				kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == second.Name && seen.CompareAndSwap(false, true) {
+						ack()
+						if mode == "failed GET" || mode == "third after failure" || mode == "buffered move" || mode == "relabel after failure" {
+							return true, nil, errors.New("read failed")
+						}
+						if mode == "stale contender" {
+							assert.NoError(t, kube.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), "ns", second.Name))
+						}
+					}
+					return false, nil, nil
+				})
+			}
+			if strings.HasPrefix(mode, "replacement") {
+				old := unlabelledFinalizerPod(ptr.To("gamma"), "previous", "10.244.0.9")
+				old.Name = second.Name
+				if mode == "replacement before" {
+					ack()
+				}
+				reads := 0
+				kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == second.Name {
+						reads++
+						ack()
+						if reads == 1 && mode == "replacement failed GET" || reads == 2 && mode == "replacement failed registration" {
+							return true, nil, errors.New("replacement read failed")
+						}
+					}
+					return false, nil, nil
+				})
+				dt.reconcileEgressPodUpdate(old, second)
+			} else if mode == "buffered move" {
+				old := second.DeepCopy()
+				old.Status.PodIP, old.Status.PodIPs = "10.244.0.9", nil
+				dt.AddPodWithUID(b, "ns/q", string(old.UID), host, old.Status.PodIP)
+				dt.reconcileEgressPodUpdate(old, second)
+				dt.NRPResources.NATGateways.Insert(b)
+				dt.OnServiceCreationComplete(b, true, nil)
+			} else {
+				dt.podInformerAddPod(second)
+			}
+			if mode == "after" {
+				ack()
+			}
+			switch mode {
+			case "third after failure":
+				third := unlabelledFinalizerPod(ptr.To("gamma"), "third", host)
+				third.Name = "r"
+				assert.NoError(t, kube.Tracker().Add(third))
+				dt.podInformerAddPod(third)
+			case "relabel after failure":
+				current := second.DeepCopy()
+				current.Labels[consts.PodLabelServiceEgressGateway] = "gamma"
+				_, err := kube.CoreV1().Pods("ns").Update(ctx, current, metav1.UpdateOptions{})
+				assert.NoError(t, err)
+			}
+			assert.True(t, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			for range 3 {
+				dt.CheckPendingPodDeletions(ctx)
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			}
+			if mode == "relabel after failure" {
+				dt.CheckPendingServiceDeletions()
+				if op := dt.pendingServiceOps[b]; assert.NotNil(t, op) {
+					assert.Equal(t, StateDeletionInProgress, op.State)
+					completeEgressCleanup(t, dt, b)
+					dt.OnServiceCreationComplete(b, true, nil)
+				}
+			}
+			refs := dt.NRPResources.Locations[host].Addresses[host].Services
+			assert.Equal(t, mode == "before" || mode == "replacement before" || mode == "stale contender", refs.Has(a))
+			assert.False(t, refs.Has(b))
+			assert.False(t, refs.Has("gamma-natgw"))
+			assert.Equal(t, mode != "stale contender" && mode != "relabel after failure", dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+			assert.Equal(t, mode == "third after failure" || mode == "relabel after failure", dt.outboundServiceHasLiveOrBufferedPodLocked("gamma-natgw"))
+			assert.Empty(t, dt.pendingPodDeletions)
+			switch mode {
+			case "buffered":
+				assert.Len(t, dt.pendingServiceOps, 1)
+				assert.Equal(t, StateCreated, dt.pendingServiceOps[a].State)
+			case "buffered move":
+				assert.Len(t, dt.pendingServiceOps, 1)
+				assert.Equal(t, StateCreated, dt.pendingServiceOps[b].State)
+				assert.False(t, dt.outboundAddressDesiredLocked(b, "10.244.0.9"))
+			default:
+				assert.Empty(t, dt.pendingServiceOps)
+			}
+		})
+	}
+}
+
+func TestUnconfirmedEgressConflict(t *testing.T) {
+	const a, b, host, v6 = "alpha-natgw", "beta-natgw", "10.0.0.1", "fd00::1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{
+		"conflict", "buffer promoted during GET", "replacement", "late ACK", "prior ACK",
+		"same identity", "different location", "confirmed gone", "two unresolved", "cancelled",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host, v6)
+			first.Status.HostIPs = []v1.HostIP{{IP: host}, {IP: v6}}
+			second := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			second.Name = "q"
+			switch mode {
+			case "same identity":
+				second.Labels = first.Labels
+			case "different location":
+				second.Status.HostIP = "10.0.0.2"
+			}
+			kube := fake.NewSimpleClientset(first, second)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b)
+			if mode == "buffer promoted during GET" {
+				dt.NRPResources.NATGateways.Delete(a)
+			}
+			dt.podInformerAddPod(first)
+			baseline := dt.GetSyncLocationsAddresses()
+			attempt := dt.applyNICPoliciesToLocationSync(baseline, nil)
+			if mode == "prior ACK" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+			allowed := mode == "prior ACK" || mode == "same identity" || mode == "different location"
+			sync := func(want bool) {
+				t.Helper()
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				assert.Equal(t, want, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+				assert.True(t, dt.NRPResources.Locations[v6].Addresses[v6].Services.Has(a))
+			}
+			attemptCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			reads, unavailable := 0, true
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				name := action.(k8stesting.GetAction).GetName()
+				if !unavailable || name == first.Name {
+					return false, nil, nil
+				}
+				reads++
+				if reads == 1 {
+					switch mode {
+					case "buffer promoted during GET":
+						dt.NRPResources.NATGateways.Insert(a)
+						dt.OnServiceCreationComplete(a, true, nil)
+					case "late ACK":
+						dt.UpdateLocationsAddresses(attempt)
+					case "cancelled":
+						cancel()
+					}
+					drainTrigger(dt.locationsUpdaterTrigger)
+					if !allowed {
+						assert.False(t, dt.GetSyncLocationsAddresses().Locations[host].Addresses[host].ServiceRef.Has(a))
+						write := dt.applyNICPoliciesToLocationSync(baseline, nil)
+						assert.False(t, write.Locations[host].Addresses[host].ServiceRef.Has(a))
+					}
+					sync(allowed)
+				}
+				return true, nil, errors.New("unavailable")
+			})
+			switch mode {
+			case "replacement":
+				old := second.DeepCopy()
+				old.UID, old.Status.PodIP, old.Status.PodIPs = "old", "10.244.0.7", nil
+				dt.reconcileEgressPodUpdate(old, second)
+			case "cancelled":
+				unlock, err := dt.lockPodFinalizer(attemptCtx, "ns/q")
+				if !assert.NoError(t, err) {
+					return
+				}
+				dt.podInformerRegisterPodGuarded(attemptCtx, second)
+				unlock()
+			default:
+				dt.podInformerAddPod(second)
+			}
+			assert.Equal(t, 1, reads)
+			if mode == "cancelled" {
+				assert.NotEmpty(t, dt.locationsUpdaterTrigger)
+				sync(true)
+				assert.Empty(t, dt.pendingPodDeletions)
+				return
+			}
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+			if mode == "two unresolved" {
+				third := second.DeepCopy()
+				third.Name, third.UID = "r", "third"
+				assert.NoError(t, kube.Tracker().Add(third))
+				dt.podInformerAddPod(third)
+			}
+			for range 2 {
+				sync(allowed)
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			unavailable = false
+			if mode == "confirmed gone" || mode == "two unresolved" {
+				assert.NoError(t, kube.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), "ns", second.Name))
+				drainTrigger(dt.locationsUpdaterTrigger)
+			}
+			dt.CheckPendingPodDeletions(ctx)
+			if mode == "confirmed gone" {
+				assert.NotEmpty(t, dt.locationsUpdaterTrigger, "a stale event must release the held owner without another event")
+			}
+			for range 3 {
+				sync(allowed || mode == "confirmed gone")
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.podFinalizerGuards)
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+		})
+	}
+}
+
+func TestUnconfirmedEgressConflictFollowsFreshStatus(t *testing.T) {
+	const a, b, host = "alpha-natgw", "beta-natgw", "10.0.0.1"
+	for _, mode := range []string{"GET", "update", "prior ACK", "moved away"} {
+		t.Run(mode, func(t *testing.T) {
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			event := unlabelledFinalizerPod(ptr.To("beta"), "second", "10.244.0.9")
+			event.Name, event.Finalizers = "q", nil
+			current := event.DeepCopy()
+			current.Status.PodIP, current.Status.PodIPs = host, nil
+			if mode == "moved away" {
+				event, current = current, event
+			}
+			kube := fake.NewSimpleClientset(first, current)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b)
+			dt.podInformerAddPod(first)
+			sync := func() {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			}
+			if mode == "prior ACK" {
+				sync()
+			}
+			updated := false
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if mode == "update" && !updated {
+					return true, event.DeepCopy(), nil
+				}
+				return false, nil, nil
+			})
+			kube.PrependReactor("update", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				updated = true
+				if mode != "update" {
+					sync()
+					assert.Equal(t, mode != "GET", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+				}
+				protected := current.DeepCopy()
+				protected.Finalizers = action.(k8stesting.UpdateAction).GetObject().(*v1.Pod).Finalizers
+				assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), protected, "ns"))
+				return true, protected, nil
+			})
+			dt.podInformerAddPod(event)
+			assert.True(t, updated)
+			for range 3 {
+				sync()
+				assert.Equal(t, mode == "prior ACK" || mode == "moved away", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+				dt.CheckPendingPodDeletions(context.Background())
+			}
+			assert.True(t, dt.outboundAddressDesiredLocked(b, current.Status.PodIP))
+			assert.False(t, dt.outboundAddressDesiredLocked(b, event.Status.PodIP))
+			assert.Empty(t, dt.pendingPodDeletions)
+		})
+	}
+}
+
+func TestUnconfirmedEgressConflictDuringCleanupAck(t *testing.T) {
+	const a, b, host = "alpha-natgw", "beta-natgw", "10.0.0.1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, changeAt := range []int{2, 3} {
+		t.Run(fmt.Sprintf("GET %d", changeAt), func(t *testing.T) {
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			second := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			second.Name, second.Finalizers = "q", nil
+			event := second.DeepCopy()
+			event.Status.PodIP, event.Status.PodIPs = "10.244.0.9", nil
+			kube := fake.NewSimpleClientset(first, second)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b)
+			dt.podInformerAddPod(first)
+			reads := 0
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.(k8stesting.GetAction).GetName() == second.Name {
+					reads++
+					switch {
+					case reads == 1:
+						return true, nil, errors.New("unavailable")
+					case reads < changeAt:
+						return true, event.DeepCopy(), nil
+					case reads == changeAt:
+						dt.UpdateLocationsAddresses(LocationData{Action: PartialUpdate})
+					}
+				}
+				return false, nil, nil
+			})
+			dt.podInformerAddPod(event)
+			dt.mergePodDeletionLocked("ns/q", &PendingPodDeletion{
+				Namespace: "ns", Name: "q", UID: "second", ServiceName: "old-natgw",
+				Addresses: []string{"10.244.0.12"}, LocationSyncPending: true, IsLastPod: true,
+			})
+			ctx := context.Background()
+			for range 4 {
+				dt.checkPendingPodDeletions(ctx, false)
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				assert.False(t, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			}
+			assert.True(t, dt.outboundAddressDesiredLocked(b, host))
+			if pending := dt.pendingPodDeletions["ns/q"]; assert.NotNil(t, pending) {
+				assert.True(t, pending.waitsForService("old-natgw"))
+			}
+			completeEgressCleanup(t, dt, "old-natgw")
+			assert.Empty(t, dt.pendingPodDeletions)
+		})
+	}
+}
+
+func TestUnconfirmedEgressConflictSupersededIntent(t *testing.T) {
+	const a, b, c, host = "alpha-natgw", "beta-natgw", "gamma-natgw", "10.0.0.1"
+	for _, mode := range []string{"new UID", "new label", "late ACK", "same identity", "moved", "gone"} {
+		t.Run(mode, func(t *testing.T) {
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			stale := unlabelledFinalizerPod(ptr.To("beta"), "old", host)
+			stale.Name, stale.Finalizers = "q", nil
+			current := stale.DeepCopy()
+			current.UID = "new"
+			switch mode {
+			case "new label":
+				current.UID, current.Labels[consts.PodLabelServiceEgressGateway] = stale.UID, "gamma"
+			case "same identity":
+				current.Labels = first.Labels
+			case "moved":
+				current.Status.PodIP, current.Status.PodIPs = "10.244.0.9", nil
+			}
+			kube := fake.NewSimpleClientset(first, current)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b, c)
+			dt.podInformerAddPod(first)
+			if mode == "late ACK" {
+				attempt := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+				ack := sync.OnceFunc(func() { dt.UpdateLocationsAddresses(attempt) })
+				kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					ack()
+					return false, nil, nil
+				})
+			}
+			assert.False(t, dt.podInformerAddPod(stale))
+			pods := v1.SchemeGroupVersion.WithResource("pods")
+			obj, err := kube.Tracker().Get(pods, "ns", current.Name)
+			assert.NoError(t, err)
+			assert.False(t, hasPodFinalizer(obj.(*v1.Pod)))
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(c))
+			dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			allowed := mode == "same identity" || mode == "moved"
+			assert.Equal(t, allowed, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			if mode == "gone" {
+				assert.NoError(t, kube.Tracker().Delete(pods, "ns", current.Name))
+			} else {
+				dt.podInformerAddPod(current)
+			}
+			for range 3 {
+				dt.CheckPendingPodDeletions(context.Background())
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			}
+			assert.Equal(t, allowed || mode == "gone", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.podFinalizerGuards)
+			assert.Empty(t, dt.pendingServiceDeletions, "the superseded event did not own either gateway")
+			assert.Empty(t, dt.pendingServiceOps)
+		})
+	}
+}
+
+func TestSupersedingEgressBeforeOwnerConfirmation(t *testing.T) {
+	const a, b, c, host = "alpha-natgw", "beta-natgw", "gamma-natgw", "10.0.0.1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"failed ADD", "later ADD", "new UID", "same identity", "other address", "gone"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			stale := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			stale.Name, stale.Finalizers = "q", nil
+			current := stale.DeepCopy()
+			current.Labels[consts.PodLabelServiceEgressGateway] = "gamma"
+			switch mode {
+			case "new UID":
+				current.UID = "replacement"
+			case "same identity":
+				current.Labels = first.Labels
+			case "other address":
+				current.Status.PodIP, current.Status.PodIPs = "10.244.0.9", nil
+			}
+			kube := fake.NewSimpleClientset(first, current)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b, c)
+			unavailable := first.Name
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.(k8stesting.GetAction).GetName() == unavailable {
+					return true, nil, errors.New("unavailable")
+				}
+				return false, nil, nil
+			})
+			if mode != "later ADD" {
+				assert.False(t, dt.podInformerAddPod(first))
+			}
+			assert.False(t, dt.podInformerAddPod(stale))
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(c))
+			for _, action := range kube.Actions() {
+				assert.Equal(t, "get", action.GetVerb(), "the stale ADD cannot finalize its successor")
+			}
+			unavailable = current.Name
+			if mode == "later ADD" {
+				assert.True(t, dt.podInformerAddPod(first))
+			}
+			reconcile := func() {
+				dt.CheckPendingPodDeletions(ctx)
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			}
+			allowed := mode == "same identity" || mode == "other address"
+			for range 2 {
+				reconcile()
+				assert.True(t, dt.outboundAddressDesiredLocked(a, host))
+				assert.Equal(t, allowed, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			}
+			unavailable = ""
+			if mode == "gone" {
+				assert.NoError(t, kube.Tracker().Delete(v1.SchemeGroupVersion.WithResource("pods"), "ns", current.Name))
+			}
+			for range 3 {
+				reconcile()
+			}
+			assert.Equal(t, allowed || mode == "gone", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.Equal(t, mode != "same identity" && mode != "gone", dt.outboundAddressDesiredLocked(c, current.Status.PodIP))
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.egressHolds)
+			assert.Empty(t, dt.podFinalizerGuards)
+			assert.Empty(t, dt.pendingServiceOps)
+		})
+	}
+}
+
+func TestEgressRegistrationHoldFollowsIdentity(t *testing.T) {
+	const host, a, b = "10.0.0.1", "alpha-natgw", "beta-natgw"
+	ctx := context.Background()
+	first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+	peer := unlabelledFinalizerPod(ptr.To("alpha"), "second", host)
+	peer.Name = "q"
+	current := peer.DeepCopy()
+	current.Labels[consts.PodLabelServiceEgressGateway] = "beta"
+	kube := fake.NewSimpleClientset(first, current)
+	dt := newTestDiffTracker()
+	dt.kubeClient = kube
+	dt.NRPResources.NATGateways.Insert(a, b)
+	dt.podInformerAddPod(first)
+	unlock, err := dt.lockPodForRegistration(ctx, "ns/q", peer)
+	if !assert.NoError(t, err) {
+		return
+	}
+	apply := func() {
+		dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+	}
+	assert.True(t, dt.GetSyncLocationsAddresses().Locations[host].Addresses[host].ServiceRef.Has(a))
+	kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == current.Name {
+			apply()
+			assert.False(t, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a), "a relabel must block a new binding before the guarded GET completes")
+		}
+		return false, nil, nil
+	})
+	assert.NotNil(t, dt.podInformerRegisterPodGuarded(ctx, current))
+	unlock()
+	dt.CheckPendingPodDeletions(ctx)
+	apply()
+	assert.False(t, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+	assert.True(t, dt.outboundAddressDesiredLocked(b, host))
+	assert.Empty(t, dt.egressHolds)
+	assert.Empty(t, dt.pendingPodDeletions)
+}
+
+func TestUnconfirmedEgressConflictAfterFinalizerUpdate(t *testing.T) {
+	const a, b, c, host = "alpha-natgw", "beta-natgw", "gamma-natgw", "10.0.0.1"
+	for _, mode := range []string{"relabel", "withdrawn", "now same identity"} {
+		t.Run(mode, func(t *testing.T) {
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			second := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			second.Name, second.Finalizers = "q", []string{"example.com/keep"}
+			kube := fake.NewSimpleClientset(first, second)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b, c)
+			dt.podInformerAddPod(first)
+			var changed atomic.Bool
+			kube.PrependReactor("update", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if !changed.CompareAndSwap(false, true) {
+					return false, nil, nil
+				}
+				current := action.(k8stesting.UpdateAction).GetObject().(*v1.Pod).DeepCopy()
+				switch mode {
+				case "relabel":
+					current.Labels[consts.PodLabelServiceEgressGateway] = "gamma"
+				case "withdrawn":
+					current.Labels = nil
+				case "now same identity":
+					current.Labels = first.Labels
+				}
+				assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), current, "ns"))
+				return true, current, nil
+			})
+			dt.podInformerAddPod(second)
+			assert.True(t, changed.Load())
+			assert.False(t, dt.outboundAddressDesiredLocked(b, host))
+			ctx := context.Background()
+			for range 4 {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			assert.Equal(t, mode != "relabel", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.Equal(t, mode == "relabel", dt.outboundAddressDesiredLocked(c, host))
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.pendingServiceOps)
+			current, err := kube.CoreV1().Pods("ns").Get(ctx, second.Name, metav1.GetOptions{})
+			if assert.NoError(t, err) {
+				assert.Equal(t, mode != "withdrawn", hasPodFinalizer(current))
+				assert.Contains(t, current.Finalizers, "example.com/keep")
+			}
+		})
+	}
+}
+
+func TestUnconfirmedEgressConflictWithBufferedOwner(t *testing.T) {
+	const a, b, host = "alpha-natgw", "beta-natgw", "10.0.0.1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflict=%t", conflict), func(t *testing.T) {
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			old := unlabelledFinalizerPod(ptr.To("beta"), "second", "10.244.0.7")
+			old.Name = "q"
+			moved := old.DeepCopy()
+			moved.Status.PodIP, moved.Status.PodIPs = host, nil
+			kube := fake.NewSimpleClientset(first, moved)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(b)
+			if conflict {
+				dt.podInformerAddPod(first)
+			}
+			dt.AddPodWithUID(b, "ns/q", "second", host, old.Status.PodIP)
+			var failed atomic.Bool
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed.CompareAndSwap(false, true) {
+					return true, nil, errors.New("unavailable")
+				}
+				return false, nil, nil
+			})
+			dt.reconcileEgressPodUpdate(old, moved)
+			assert.True(t, failed.Load())
+			assert.Equal(t, !conflict, dt.GetSyncLocationsAddresses().Locations[host].Addresses[host].ServiceRef.Has(b))
+			if conflict {
+				dt.NRPResources.NATGateways.Insert(a)
+				dt.OnServiceCreationComplete(a, true, nil)
+			}
+			for range 3 {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingPodDeletions(context.Background())
+			}
+			refs := dt.NRPResources.Locations[host].Addresses[host].Services
+			assert.False(t, refs.Has(a))
+			assert.Equal(t, !conflict, refs.Has(b))
+			assert.True(t, dt.outboundAddressDesiredLocked(b, host))
+			assert.Empty(t, dt.pendingPodDeletions)
+		})
+	}
+}
+
+func TestEgressRegistrationWaitingForGuard(t *testing.T) {
+	const a, b, host = "alpha-natgw", "beta-natgw", "10.0.0.1"
+	for _, mode := range []string{"add", "relabel", "replacement", "already serving", "late ACK", "gone", "cancelled", "same identity", "another address", "pending deletion"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			second := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			second.Name = "q"
+			old := unlabelledFinalizerPod(ptr.To("gamma"), "second", "10.244.0.9")
+			old.Name = second.Name
+			switch mode {
+			case "same identity":
+				second.Labels = first.Labels
+			case "another address":
+				second.Status.PodIP, second.Status.PodIPs = "10.244.0.8", nil
+			case "replacement", "cancelled":
+				old.UID = "previous"
+			}
+			kube := fake.NewSimpleClientset(first, second)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b)
+			dt.podInformerAddPod(first)
+			var attempt LocationData
+			if mode == "already serving" || mode == "late ACK" {
+				attempt = dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			}
+			if mode == "already serving" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+			if mode == "pending deletion" {
+				dt.AddPodWithUID(b, "ns/previous", "prior", host, "10.244.0.9")
+				dt.DeletePod(b, host, []string{"10.244.0.9"}, "ns", "previous", "prior")
+			}
+			unlock, err := dt.lockPodFinalizer(ctx, "ns/q")
+			if !assert.NoError(t, err) {
+				return
+			}
+			release := sync.OnceFunc(unlock)
+			defer release()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				switch mode {
+				case "relabel", "replacement":
+					dt.reconcileEgressPodUpdate(old, second)
+				case "cancelled":
+					dt.recheckEgressOwner(ctx, egressPodOwner{"ns/q", "previous"}, second)
+				default:
+					dt.podInformerAddPod(second)
+				}
+			}()
+			if !assert.Eventually(t, func() bool {
+				dt.mu.Lock()
+				defer dt.mu.Unlock()
+				return dt.podFinalizerGuards["ns/q"].users == 2
+			}, 3*time.Second, time.Millisecond) {
+				return
+			}
+			if mode == "late ACK" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+			apply := func() {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingServiceDeletions()
+			}
+			apply()
+			allowed := mode == "already serving" || mode == "same identity" || mode == "another address"
+			assert.Equal(t, allowed, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.False(t, dt.outboundAddressDesiredLocked(b, host))
+			if mode == "pending deletion" {
+				assert.Equal(t, StateDeletionPending, dt.pendingServiceOps[b].State)
+			}
+			if mode == "gone" {
+				assert.NoError(t, kube.CoreV1().Pods("ns").Delete(ctx, second.Name, metav1.DeleteOptions{}))
+			}
+			if mode == "cancelled" {
+				cancel()
+			} else {
+				release()
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("registration did not finish")
+			}
+			release()
+			for range 3 {
+				dt.CheckPendingPodDeletions(context.Background())
+				apply()
+			}
+			assert.Equal(t, allowed || mode == "gone" || mode == "cancelled", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.Empty(t, dt.podFinalizerGuards)
+			assert.Empty(t, dt.pendingPodDeletions)
+		})
+	}
+}
+
+func TestEgressRegistrationSupersedesFailedIntent(t *testing.T) {
+	const a, b, c, host = "alpha-natgw", "beta-natgw", "gamma-natgw", "10.0.0.1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"relabel", "moved", "replay", "prior cleanup", "prior UID", "still conflicting"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			peer := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			peer.Name, peer.Finalizers = "q", nil
+			kube := fake.NewSimpleClientset(first, peer)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b, c)
+			dt.podInformerAddPod(first)
+			if mode == "prior cleanup" || mode == "prior UID" {
+				uid := "second"
+				if mode == "prior UID" {
+					uid = "older"
+				}
+				dt.AddPodWithUID(c, "ns/q", uid, host, "10.244.0.12")
+				dt.DeletePod(c, host, []string{"10.244.0.12"}, "ns", "q", uid)
+			}
+			unavailable := true
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable {
+					return true, nil, errors.New("read failed")
+				}
+				return false, nil, nil
+			})
+			dt.podInformerAddPod(peer)
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+			next := peer.DeepCopy()
+			next.Labels[consts.PodLabelServiceEgressGateway] = "alpha"
+			switch mode {
+			case "moved":
+				next.Status.PodIP, next.Status.PodIPs = "10.244.0.8", nil
+			case "still conflicting":
+				next.Labels[consts.PodLabelServiceEgressGateway] = "gamma"
+			}
+			_, err := kube.CoreV1().Pods("ns").Update(ctx, next, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			unavailable = false
+			if mode == "replay" {
+				dt.podInformerAddPod(next)
+			} else {
+				dt.reconcileEgressPodUpdate(peer, next)
+			}
+			unavailable = true
+			for range 3 {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingPodDeletions(ctx)
+				refs := dt.NRPResources.Locations[host].Addresses
+				assert.Equal(t, mode != "still conflicting", refs[host].Services.Has(a))
+				assert.Equal(t, mode == "moved", refs["10.244.0.8"].Services.Has(a))
+			}
+			assert.False(t, dt.outboundAddressDesiredLocked(b, host))
+			if mode == "prior cleanup" || mode == "prior UID" {
+				if pending := dt.pendingPodDeletions["ns/q"]; assert.NotNil(t, pending) {
+					assert.True(t, pending.waitsForService(c))
+				}
+			}
+			unavailable = false
+			for range 4 {
+				dt.CheckPendingPodDeletions(ctx)
+				dt.CheckPendingServiceDeletions()
+				for _, name := range []string{b, c} {
+					if op := dt.pendingServiceOps[name]; op != nil && op.State == StateDeletionInProgress {
+						completeEgressCleanup(t, dt, name)
+						dt.OnServiceCreationComplete(name, true, nil)
+					}
+				}
+			}
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+		})
+	}
+}
+
+func TestSharedEgressDepartureReadBudget(t *testing.T) {
+	const a, host = "alpha-natgw", "10.0.0.1"
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("last owner missing=%t", missing), func(t *testing.T) {
+			ctx := context.Background()
+			kube := fake.NewSimpleClientset()
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a)
+			sync := func() {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			var pods []*v1.Pod
+			for i := range 12 {
+				name := fmt.Sprintf("member-%02d", i)
+				pod := unlabelledFinalizerPod(ptr.To("alpha"), name, host)
+				pod.Name, pod.Spec.HostNetwork = name, true
+				assert.NoError(t, kube.Tracker().Add(pod))
+				dt.podInformerAddPod(pod)
+				pods = append(pods, pod)
+			}
+			sync()
+			sync()
+			assert.True(t, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			last := pods[len(pods)-1]
+			if missing {
+				assert.NoError(t, kube.CoreV1().Pods("ns").Delete(ctx, last.Name, metav1.DeleteOptions{}))
+			}
+			survivorReads := 0
+			for _, departing := range pods[:len(pods)-1] {
+				assert.NoError(t, kube.CoreV1().Pods("ns").Delete(ctx, departing.Name, metav1.DeleteOptions{}))
+				kube.ClearActions()
+				dt.podInformerRemovePod(departing)
+				sync()
+				sync()
+				for _, action := range kube.Actions() {
+					if get, ok := action.(k8stesting.GetAction); ok && get.GetName() != departing.Name {
+						survivorReads++
+					}
+				}
+			}
+			assert.LessOrEqual(t, survivorReads, 2, "only the final survivor needs a guarded check")
+			assert.Equal(t, !missing, dt.outboundAddressDesiredLocked(a, host))
+			assert.Equal(t, !missing, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+		})
+	}
+}
+
+func TestSharedEgressConflictStartsAtDifferentIdentity(t *testing.T) {
+	const a, b, host = "alpha-natgw", "beta-natgw", "10.0.0.1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"relabel", "fresh GET", "failed recheck", "already conflicting", "late ACK"} {
+		t.Run(mode, func(t *testing.T) {
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			peer := unlabelledFinalizerPod(ptr.To("alpha"), "second", host)
+			peer.Name = "q"
+			if mode == "already conflicting" {
+				peer.Labels[consts.PodLabelServiceEgressGateway] = "beta"
+			}
+			kube := fake.NewSimpleClientset(first, peer)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, b)
+			dt.podInformerAddPod(first)
+			attempt := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			assert.True(t, attempt.Locations[host].Addresses[host].ServiceRef.Has(a))
+			unavailable := true
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable && action.(k8stesting.GetAction).GetName() == peer.Name {
+					return true, nil, errors.New("unavailable")
+				}
+				return false, nil, nil
+			})
+			dt.podInformerAddPod(peer)
+			if mode != "late ACK" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+			next := peer.DeepCopy()
+			next.Labels[consts.PodLabelServiceEgressGateway] = "beta"
+			ctx := context.Background()
+			_, err := kube.CoreV1().Pods("ns").Update(ctx, next, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			unavailable = mode == "failed recheck"
+			if mode != "fresh GET" {
+				dt.reconcileEgressPodUpdate(peer, next)
+			}
+			if mode == "late ACK" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+			want := mode != "late ACK" && mode != "already conflicting"
+			for range 4 {
+				dt.CheckPendingPodDeletions(ctx)
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				assert.Equal(t, want, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+				unavailable = false
+			}
+			assert.True(t, dt.outboundAddressDesiredLocked(a, host))
+			assert.True(t, dt.outboundAddressDesiredLocked(b, host))
+			assert.Empty(t, dt.pendingPodDeletions)
+		})
+	}
+}
+
+func TestSharedEgressSurvivorDuringPromotion(t *testing.T) {
+	const a, host = "alpha-natgw", "10.0.0.1"
+	for _, mode := range []string{"serving", "not acknowledged", "gone", "full replay"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			peer := first.DeepCopy()
+			peer.Name, peer.UID = "q", "peer"
+			kube := fake.NewSimpleClientset(first, peer)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.podInformerAddPod(first)
+			dt.podInformerAddPod(peer)
+			unavailable := true
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable && action.(k8stesting.GetAction).GetName() == peer.Name {
+					return true, nil, errors.New("unavailable")
+				}
+				return false, nil, nil
+			})
+			dt.NRPResources.NATGateways.Insert(a)
+			dt.OnServiceCreationComplete(a, true, nil)
+			dt.CheckPendingPodDeletions(ctx)
+			assert.True(t, dt.HasPendingPodDeletion("ns", peer.Name, string(peer.UID)))
+			sync := func() {
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			serving := mode != "not acknowledged"
+			if serving {
+				sync()
+				assert.True(t, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			}
+			api := kube.CoreV1().Pods("ns")
+			if mode == "gone" {
+				assert.NoError(t, api.Delete(ctx, peer.Name, metav1.DeleteOptions{}))
+			}
+			assert.NoError(t, api.Delete(ctx, first.Name, metav1.DeleteOptions{}))
+			dt.podInformerRemovePod(first)
+			dt.locationRecoveryPending = mode == "full replay"
+			for range 2 {
+				sync()
+				assert.Equal(t, serving, dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+				assert.Empty(t, dt.pendingServiceDeletions)
+			}
+			unavailable = false
+			for range 3 {
+				sync()
+			}
+			assert.Equal(t, mode != "gone", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.Empty(t, dt.pendingPods)
+			assert.Empty(t, dt.pendingPodDeletions)
+			if mode != "gone" {
+				assert.Equal(t, string(peer.UID), dt.K8sResources.Nodes[host].Pods[host].OutboundPodUID)
+			}
+		})
+	}
+}
+
+func TestSharedEgressRecheckIsAddressScoped(t *testing.T) {
+	const a, b, host, v6 = "alpha-natgw", "beta-natgw", "10.0.0.1", "fd00::1"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{
+		"IPv4", "IPv6", "both", "create first", "create last", "pending before", "pending after", "moved", "replacement",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host, v6)
+			first.Status.HostIPs = []v1.HostIP{{IP: host}, {IP: v6}}
+			peer := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			peer.Name = "q"
+			switch mode {
+			case "IPv6":
+				peer.Status.HostIP, peer.Status.PodIP, peer.Status.PodIPs = v6, v6, nil
+			case "both":
+				peer.Status = first.Status
+			}
+			kube := fake.NewSimpleClientset(first, peer)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			buffered := mode == "create first" || mode == "create last"
+			if !buffered {
+				dt.NRPResources.NATGateways.Insert(a, b)
+			}
+			dt.podInformerAddPod(first)
+			if mode == "pending before" {
+				dt.enqueuePodResolution(ctx, first)
+			}
+			dt.podInformerAddPod(peer)
+			if mode == "pending after" {
+				dt.enqueuePodResolution(ctx, first)
+			}
+			if buffered {
+				order := []string{a, b}
+				if mode == "create last" {
+					order = []string{b, a}
+				}
+				for _, name := range order {
+					dt.NRPResources.NATGateways.Insert(name)
+					dt.OnServiceCreationComplete(name, true, nil)
+				}
+			}
+			moved := mode == "moved" || mode == "replacement"
+			if moved {
+				next := first.DeepCopy()
+				next.Status.PodIPs[1].IP = "fd00::2"
+				if mode == "replacement" {
+					next.UID = "next"
+				}
+				_, err := kube.CoreV1().Pods("ns").Update(ctx, next, metav1.UpdateOptions{})
+				assert.NoError(t, err)
+			}
+			reads, unavailable := 0, true
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable && action.(k8stesting.GetAction).GetName() == first.Name {
+					reads++
+					if !moved || reads > 1 {
+						return true, nil, errors.New("unavailable")
+					}
+				}
+				return false, nil, nil
+			})
+			sync := func() {
+				dt.CheckPendingPodDeletions(ctx)
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+			}
+			for range 2 {
+				sync()
+				assert.Equal(t, mode == "IPv6", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+				assert.Equal(t, mode == "IPv4" || buffered, dt.NRPResources.Locations[v6].Addresses[v6].Services.Has(a))
+				assert.NotContains(t, dt.NRPResources.Locations[v6].Addresses, "fd00::2")
+			}
+			assert.Positive(t, reads)
+			unavailable = false
+			for range 4 {
+				sync()
+			}
+			addresses := dt.NRPResources.Locations[v6].Addresses
+			assert.Equal(t, mode == "IPv6", dt.NRPResources.Locations[host].Addresses[host].Services.Has(a))
+			assert.Equal(t, mode != "IPv6" && mode != "both" && !moved, addresses[v6].Services.Has(a))
+			assert.Equal(t, moved, addresses["fd00::2"].Services.Has(a))
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.pendingPods)
+		})
+	}
+}
+
+func TestSharedEgressRelabelKeepsServingDecision(t *testing.T) {
+	const a, b, c, host = "alpha-natgw", "beta-natgw", "gamma-natgw", "10.0.0.1"
+	for _, mode := range []string{"update", "replay", "resolution", "buffered", "already serving", "different address"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+			peer := unlabelledFinalizerPod(ptr.To("beta"), "second", host)
+			peer.Name = "q"
+			kube := fake.NewSimpleClientset(first, peer)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(a, c)
+			if mode != "buffered" {
+				dt.NRPResources.NATGateways.Insert(b)
+			}
+			dt.podInformerAddPod(first)
+			attempt := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			assert.True(t, attempt.Locations[host].Addresses[host].ServiceRef.Has(a))
+			if mode == "already serving" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+			dt.podInformerAddPod(peer)
+			if mode != "already serving" {
+				dt.UpdateLocationsAddresses(attempt)
+			}
+
+			next := peer.DeepCopy()
+			next.Labels[consts.PodLabelServiceEgressGateway] = "gamma"
+			if mode == "different address" {
+				next.Status.PodIP, next.Status.PodIPs = "10.244.0.9", nil
+			}
+			_, err := kube.CoreV1().Pods("ns").Update(ctx, next, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			switch mode {
+			case "replay":
+				dt.podInformerAddPod(next)
+			case "resolution":
+				dt.enqueuePodResolution(ctx, peer)
+			default:
+				dt.reconcileEgressPodUpdate(peer, next)
+			}
+			for range 3 {
+				dt.CheckPendingPodDeletions(ctx)
+				dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+				dt.CheckPendingServiceDeletions()
+			}
+			if mode != "buffered" {
+				if op := dt.pendingServiceOps[b]; assert.NotNil(t, op) {
+					assert.Equal(t, StateDeletionInProgress, op.State)
+					completeEgressCleanup(t, dt, b)
+					dt.OnServiceCreationComplete(b, true, nil)
+				}
+			}
+			dt.CheckPendingPodDeletions(ctx)
+			refs := dt.NRPResources.Locations[host].Addresses[host].Services
+			assert.Equal(t, mode == "already serving" || mode == "different address", refs.Has(a))
+			assert.False(t, refs.Has(b))
+			assert.False(t, refs.Has(c))
+			assert.True(t, dt.outboundAddressDesiredLocked(c, next.Status.PodIP))
+			assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.pendingServiceOps)
 		})
 	}
 }
@@ -2619,6 +4022,466 @@ func TestPodInformerRemovePod_ReleasesFinalizerWhenLabelValueEmptied(t *testing.
 	assert.NoError(t, err)
 	assert.True(t, hasFinalizer(gotLabelled.Finalizers, ServiceGatewayPodCleanupFinalizer),
 		"control: a labelled pod keeps its finalizer until its addresses drain from NRP")
+}
+
+func TestPodReplayUsesFreshRegistrationResult(t *testing.T) {
+	const service, host = "payments-natgw", "10.0.0.1"
+	for _, mode := range []string{"gone", "unlabelled", "no addresses", "wrong family", "malformed", "control"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			listed := newEgressPod("p", "ns", "payments", "node", "10.244.0.7", host, v1.PodRunning)
+			listed.UID = "uid"
+			kube := fake.NewSimpleClientset()
+			current := listed.DeepCopy()
+			switch mode {
+			case "unlabelled":
+				current.Labels = nil
+			case "no addresses":
+				current.Status.PodIP = ""
+			case "wrong family":
+				current.Status.HostIPs = []v1.HostIP{{IP: "fd00::1"}}
+			case "malformed":
+				current.Status.HostIP = "bad"
+			}
+			if mode != "gone" {
+				assert.NoError(t, kube.Tracker().Add(current))
+			}
+			kube.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.ListAction).GetListRestrictions().Labels.String() == "" {
+					return false, nil, nil
+				}
+				return true, &v1.PodList{Items: []v1.Pod{*listed}}, nil
+			})
+			kube.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
+				return true, watch.NewRaceFreeFake(), nil
+			})
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(service)
+			dt.K8sResources.Egresses.Insert(service)
+			dt.AddPodWithUID(service, "ns/p", "uid", host, listed.Status.PodIP)
+			dt.mu.Lock()
+			dt.beginInitializationLocked()
+			dt.mu.Unlock()
+			if !assert.NoError(t, dt.SetUpPodInformer(ctx.Done())) {
+				return
+			}
+			diff := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			assert.Equal(t, mode == "control", diff.Locations[host].Addresses[listed.Status.PodIP].ServiceRef.Has(service))
+			dt.mu.Lock()
+			defer dt.mu.Unlock()
+			assert.Equal(t, mode == "control", dt.outboundServiceHasLiveOrBufferedPodLocked(service))
+		})
+	}
+}
+
+func TestUnconfirmedPeerDuringLastPodDrain(t *testing.T) {
+	const service = "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"survivor", "already draining", "GET in flight", "registered during GET", "gone", "unrelated"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To("payments"), "old", "10.244.0.7")
+			withdrawn := first.DeepCopy()
+			withdrawn.Labels = nil
+			peer := unlabelledFinalizerPod(ptr.To("payments"), "next", "10.244.0.8")
+			peer.Name, peer.Finalizers = "peer", nil
+			if mode == "unrelated" {
+				peer.Labels[consts.PodLabelServiceEgressGateway] = "other"
+			}
+			kube := fake.NewSimpleClientset(withdrawn, peer)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			registerFirst := func() {
+				dt.NRPResources.NATGateways.Insert(service)
+				dt.setBYONATGatewayID(service, byoNATGatewayARMID("payments"))
+				if mode != "already draining" {
+					dt.pendingServiceOps[service] = &ServiceOperationState{
+						ServiceName: service, Config: NewOutboundServiceConfig(service, nil), State: StateCreated,
+					}
+				}
+				dt.AddPodWithUID(service, "ns/p", "old", first.Status.HostIP, first.Status.PodIP)
+				dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+			}
+			if mode != "registered during GET" {
+				registerFirst()
+			}
+			drain := func() {
+				dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+				dt.CheckPendingServiceDeletions()
+			}
+			deleting := func() bool {
+				op := dt.pendingServiceOps[service]
+				return op != nil && op.State == StateDeletionInProgress
+			}
+			pendingFirst := mode == "already draining" || mode == "GET in flight"
+			if pendingFirst {
+				dt.podInformerRemovePod(first)
+			}
+			unavailable := true
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if !unavailable || action.(k8stesting.GetAction).GetName() != peer.Name {
+					return false, nil, nil
+				}
+				if mode == "GET in flight" || mode == "registered during GET" {
+					if mode == "registered during GET" {
+						registerFirst()
+						dt.DeletePod(service, first.Status.HostIP, []string{first.Status.PodIP}, "ns", first.Name, "old")
+					}
+					unavailable = false
+					drain()
+					assert.False(t, deleting(), "an outstanding peer read must prevent dispatch")
+					return false, nil, nil
+				}
+				return true, nil, apierrors.NewServiceUnavailable("peer read unavailable")
+			})
+			dt.podInformerAddPod(peer)
+			if !pendingFirst && mode != "registered during GET" {
+				dt.podInformerRemovePod(first)
+			}
+			if unavailable {
+				assert.False(t, dt.outboundAddressDesiredLocked(service, peer.Status.PodIP), "a failed GET cannot authorize publication")
+			}
+			drain()
+			dt.CheckPendingPodDeletions(ctx)
+			assert.False(t, dt.NRPResources.Locations[first.Status.HostIP].Addresses[first.Status.PodIP].Services.Has(service))
+			if mode == "unrelated" {
+				assert.True(t, deleting(), "do not hold another gateway")
+				return
+			}
+			if !assert.False(t, deleting(), "deletion was dispatched before resolving the peer") {
+				return
+			}
+			api := kube.CoreV1().Pods("ns")
+			if mode == "gone" {
+				assert.NoError(t, api.Delete(ctx, peer.Name, metav1.DeleteOptions{}))
+			}
+			unavailable = false
+			dt.CheckPendingPodDeletions(ctx)
+			drain()
+			dt.CheckPendingPodDeletions(ctx)
+			if mode == "gone" {
+				assert.True(t, deleting())
+				assert.True(t, dt.HasPendingPodDeletion("ns", first.Name, "old"))
+				assert.False(t, dt.HasPendingPodDeletion("ns", peer.Name, "next"))
+				return
+			}
+			assert.False(t, deleting())
+			assert.Empty(t, dt.pendingServiceDeletions)
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Equal(t, "next", dt.K8sResources.Nodes[peer.Status.HostIP].Pods[peer.Status.PodIP].OutboundPodUID)
+			assert.True(t, dt.NRPResources.Locations[peer.Status.HostIP].Addresses[peer.Status.PodIP].Services.Has(service))
+			old, err := api.Get(ctx, first.Name, metav1.GetOptions{})
+			if assert.NoError(t, err) {
+				assert.Equal(t, []string{"example.com/keep"}, old.Finalizers)
+			}
+		})
+	}
+}
+
+func TestLastPodDeletionAfterRegistrationRefresh(t *testing.T) {
+	const service, host = "payments-natgw", "10.0.0.1"
+	for _, mode := range []string{"no addresses", "no matching location", "survivor"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			old := unlabelledFinalizerPod(nil, "old", "10.244.0.7")
+			peer := unlabelledFinalizerPod(ptr.To("payments"), "next", "10.244.0.8")
+			peer.Name = "peer"
+			current := peer.DeepCopy()
+			switch mode {
+			case "no addresses":
+				current.Status.PodIP, current.Status.PodIPs = "", nil
+			case "no matching location":
+				current.Status.PodIP, current.Status.PodIPs = "fd00::8", nil
+			case "survivor":
+				current.Status.PodIP, current.Status.PodIPs = "10.244.0.9", nil
+			}
+			kube := fake.NewSimpleClientset(old, current)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(service)
+			dt.AddPodWithUID(service, "ns/p", "old", host, old.Status.PodIP)
+			dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+			kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.(k8stesting.GetAction).GetName() == peer.Name {
+					dt.DeletePod(service, host, []string{old.Status.PodIP}, "ns", old.Name, "old")
+					drainTrigger(dt.locationsUpdaterTrigger)
+					dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+					dt.CheckPendingServiceDeletions()
+					assert.Equal(t, StateDeletionPending, dt.pendingServiceOps[service].State)
+					assert.Empty(t, dt.locationsUpdaterTrigger)
+				}
+				return false, nil, nil
+			})
+			dt.podInformerAddPod(peer)
+			assert.Empty(t, dt.egressHolds)
+			if !assert.NotEmpty(t, dt.locationsUpdaterTrigger, "the last hold must resume cleanup without another event") {
+				return
+			}
+			dt.CheckPendingServiceDeletions()
+			if mode == "survivor" {
+				assert.Equal(t, StateCreated, dt.pendingServiceOps[service].State)
+				assert.True(t, dt.outboundAddressDesiredLocked(service, current.Status.PodIP))
+				assert.Empty(t, dt.pendingServiceDeletions)
+				return
+			}
+			assert.Equal(t, StateDeletionInProgress, dt.pendingServiceOps[service].State)
+			assert.True(t, dt.HasPendingPodDeletion("ns", old.Name, "old"))
+			completeEgressCleanup(t, dt, service)
+			dt.OnServiceCreationComplete(service, true, nil)
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.Empty(t, dt.pendingServiceOps)
+			got, err := kube.CoreV1().Pods("ns").Get(ctx, old.Name, metav1.GetOptions{})
+			if assert.NoError(t, err) {
+				assert.Equal(t, []string{"example.com/keep"}, got.Finalizers)
+			}
+		})
+	}
+}
+
+func TestRegistrationRefreshReleasesUnclaimedBYOLink(t *testing.T) {
+	const service = "payments-natgw"
+	for _, mode := range []string{"empty", "different service", "another registration"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			peer := unlabelledFinalizerPod(ptr.To("payments"), "next", "10.244.0.8")
+			event := peer
+			current := peer.DeepCopy()
+			if mode == "different service" {
+				current.Labels[consts.PodLabelServiceEgressGateway] = "other"
+				event = current
+			} else {
+				current.Status.PodIP, current.Status.PodIPs = "", nil
+			}
+			dt := newTestDiffTracker()
+			dt.kubeClient = fake.NewSimpleClientset(current)
+			unlock, err := dt.lockPodForRegistration(ctx, "ns/p", peer)
+			if !assert.NoError(t, err) {
+				return
+			}
+			var release func()
+			if mode == "another registration" {
+				other := unlabelledFinalizerPod(ptr.To("payments"), "other", "10.244.0.9")
+				other.Name = "other"
+				release, err = dt.lockPodForRegistration(ctx, "ns/other", other)
+				assert.NoError(t, err)
+			}
+			dt.pendingBYOLinks = map[string][]string{service: {byoNATGatewayARMID("payments")}}
+			dt.podInformerRegisterPodGuarded(ctx, event)
+			unlock()
+			if release != nil {
+				assert.Contains(t, dt.pendingBYOLinks, service)
+				release()
+			}
+			assert.Empty(t, dt.pendingBYOLinks)
+			assert.Empty(t, dt.egressHolds)
+		})
+	}
+}
+
+func TestUnconfirmedReaddResumesLastPodDeletion(t *testing.T) {
+	const service = "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gone=%t", gone), func(t *testing.T) {
+			pod := unlabelledFinalizerPod(ptr.To("payments"), "uid", "10.244.0.7")
+			kube := fake.NewSimpleClientset()
+			if !gone {
+				unlabelled := pod.DeepCopy()
+				unlabelled.Labels = nil
+				assert.NoError(t, kube.Tracker().Add(unlabelled))
+			}
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(service)
+			dt.AddPodWithUID(service, "ns/p", "uid", pod.Status.HostIP, pod.Status.PodIP)
+			dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+			dt.DeletePod(service, pod.Status.HostIP, []string{pod.Status.PodIP}, "ns", "p", "uid")
+			unavailable := true
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable {
+					return true, nil, apierrors.NewServiceUnavailable("re-add unavailable")
+				}
+				return false, nil, nil
+			})
+			dt.podInformerAddPod(pod)
+			dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+			dt.CheckPendingServiceDeletions()
+			assert.Equal(t, StateDeletionPending, dt.pendingServiceOps[service].State)
+			select {
+			case <-dt.locationsUpdaterTrigger:
+			default:
+			}
+			unavailable = false
+			assert.False(t, dt.CheckPendingPodDeletions(context.Background()))
+			assert.NotEmpty(t, dt.locationsUpdaterTrigger, "no future event is guaranteed after a negative lookup")
+			dt.CheckPendingServiceDeletions()
+			assert.Equal(t, StateDeletionInProgress, dt.pendingServiceOps[service].State)
+			assert.Equal(t, !gone, dt.HasPendingPodDeletion("ns", "p", "uid"))
+		})
+	}
+}
+
+func TestPodReplayUnconfirmedReplacement(t *testing.T) {
+	const service = "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"missing", "new key", "outage", "unlabelled", "confirmed later", "new member"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			next := newEgressPod("p", "ns", "payments", "node", "10.244.0.8", "10.0.0.1", v1.PodRunning)
+			next.UID = "next"
+			kube := fake.NewSimpleClientset()
+			active := mode == "confirmed later" || mode == "new member"
+			if mode == "unlabelled" || active {
+				actual := next.DeepCopy()
+				if mode == "unlabelled" {
+					actual.Labels = nil
+				}
+				assert.NoError(t, kube.Tracker().Add(actual))
+			}
+			kube.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.ListAction).GetListRestrictions().Labels.String() == "" {
+					return false, nil, nil
+				}
+				return true, &v1.PodList{Items: []v1.Pod{*next}}, nil
+			})
+			kube.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
+				return true, watch.NewRaceFreeFake(), nil
+			})
+			var unavailable atomic.Bool
+			unavailable.Store(true)
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable.Load() {
+					if mode != "outage" && !active {
+						unavailable.Store(false)
+					}
+					return true, nil, apierrors.NewServiceUnavailable("read unavailable")
+				}
+				return false, nil, nil
+			})
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.NRPResources.NATGateways.Insert(service)
+			if mode != "new key" && mode != "new member" {
+				dt.K8sResources.Egresses.Insert(service)
+				dt.AddPodWithUID(service, "ns/p", "old", next.Status.HostIP, "10.244.0.7")
+			}
+			dt.mu.Lock()
+			dt.beginInitializationLocked()
+			dt.mu.Unlock()
+			if !assert.NoError(t, dt.SetUpPodInformer(ctx.Done())) {
+				return
+			}
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+			unavailable.Store(false)
+			dt.CheckPendingPodDeletions(ctx)
+			dt.CheckPendingPodDeletions(ctx)
+			after := dt.GetSyncLocationsAddresses().Locations[next.Status.HostIP].Addresses
+			assert.Equal(t, active, after[next.Status.PodIP].ServiceRef.Has(service))
+			assert.NotContains(t, after, "10.244.0.7")
+		})
+	}
+}
+
+func TestSetUpPodInformerReconcilesStartupOwners(t *testing.T) {
+	const identity, service = "startup", "startup-natgw"
+	for _, mode := range []string{"deleted", "unlabelled", "replaced", "inactive", "survivor", "read failure"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			old := newEgressPod("old", "ns", identity, "node", "10.244.0.7", "10.0.0.1", v1.PodRunning)
+			old.UID = "uid-old"
+			old.Status.PodIPs = []v1.PodIP{{IP: old.Status.PodIP}, {IP: "fd00::7"}}
+			old.Status.HostIPs = []v1.HostIP{{IP: old.Status.HostIP}, {IP: "fd00::1"}}
+			kube := fake.NewSimpleClientset(old)
+			k8s := newK8sStateForSeeders()
+			_, err := processK8sEgresses(ctx, kube, &k8s)
+			if !assert.NoError(t, err) {
+				return
+			}
+			addInboundIdentityToPod(&k8s, old.Status.HostIP, old.Status.PodIP, "inbound-lb")
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(newTestDiffTracker().logger, k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			dt.reconcileServices(dt.GetSyncOperations(), nil)
+			dt.NRPResources.LoadBalancers.Insert("inbound-lb")
+			api := kube.CoreV1().Pods("ns")
+			current := old.DeepCopy()
+			switch mode {
+			case "deleted":
+				assert.NoError(t, api.Delete(ctx, old.Name, metav1.DeleteOptions{}))
+			case "replaced", "survivor":
+				assert.NoError(t, api.Delete(ctx, old.Name, metav1.DeleteOptions{}))
+				peer := newEgressPod("peer", "ns", identity, "node", "10.244.0.9", old.Status.HostIP, v1.PodRunning)
+				peer.UID = "uid-new"
+				if mode == "replaced" {
+					peer.Name = old.Name
+				}
+				_, err = api.Create(ctx, peer, metav1.CreateOptions{})
+			case "inactive":
+				current.Status.Phase = v1.PodSucceeded
+				_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+			default:
+				current.Labels = nil
+				_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+			}
+			assert.NoError(t, err)
+			var unavailable atomic.Bool
+			unavailable.Store(mode == "read failure")
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if unavailable.Load() {
+					return true, nil, apierrors.NewServiceUnavailable("pod lookup unavailable")
+				}
+				return false, nil, nil
+			})
+			if !assert.NoError(t, dt.SetUpPodInformer(ctx.Done())) {
+				return
+			}
+			if mode == "read failure" {
+				assert.True(t, dt.HasPendingPodDeletion("ns", "old", "uid-old"))
+				dt.mu.Lock()
+				assert.True(t, dt.outboundPodExistsLocked(service, old.Status.HostIP, old.Status.PodIP))
+				dt.mu.Unlock()
+				unavailable.Store(false)
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			dt.mu.Lock()
+			for _, node := range dt.K8sResources.Nodes {
+				for _, pod := range node.Pods {
+					assert.NotEqual(t, "uid-old", pod.OutboundPodUID)
+				}
+			}
+			_, counted := dt.outboundIdentityPodRefCount.Load(service)
+			assert.False(t, counted, "both old address families must leave desired state")
+			assert.True(t, dt.K8sResources.Nodes[old.Status.HostIP].Pods[old.Status.PodIP].InboundIdentities.Has("inbound-lb"))
+			if mode == "survivor" || mode == "replaced" {
+				if assert.Len(t, dt.pendingPods[service], 1) {
+					assert.Equal(t, "uid-new", dt.pendingPods[service][0].PodUID)
+				}
+				assert.Empty(t, dt.pendingServiceDeletions)
+				dt.mu.Unlock()
+				dt.OnServiceCreationComplete(service, true, nil)
+				locations := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil).Locations
+				assert.True(t, locations[old.Status.HostIP].Addresses["10.244.0.9"].ServiceRef.Has(service))
+				assert.False(t, locations[old.Status.HostIP].Addresses[old.Status.PodIP].ServiceRef.Has(service))
+				assert.NotContains(t, locations["fd00::1"].Addresses, "fd00::7")
+				return
+			}
+			assert.NotContains(t, dt.pendingServiceOps, service, "the undispatched create must retire")
+			assert.False(t, dt.K8sResources.Egresses.Has(service))
+			dt.mu.Unlock()
+		})
+	}
 }
 
 func TestSetUpPodInformer_ReleasesPodsUnlabelledDuringInitialization(t *testing.T) {

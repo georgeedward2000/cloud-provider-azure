@@ -278,8 +278,8 @@ func (lu *LocationsUpdater) process(ctx context.Context) {
 		lu.diffTracker.CheckPendingServiceDeletions()
 		readyRemovalPending := lu.diffTracker.CheckPendingPodDeletions(ctx)
 		if lu.initPodFinalizersStillPending() || readyRemovalPending {
-			// Retry instead of reporting success: during init, init completion requires
-			// pendingPodDeletions==0; post-init, a ready non-last finalizer removal that failed
+			// Retry instead of reporting success: during init, recovered drains block completion;
+			// post-init, a ready non-last finalizer removal that failed
 			// transiently must be retried via backoffAndRetry rather than waiting for the next
 			// unrelated trigger (which on a quiet cluster could strand the pod Terminating).
 			lu.logger.V(4).Info("Pod finalizer removal incomplete, retrying")
@@ -363,10 +363,7 @@ func (lu *LocationsUpdater) process(ctx context.Context) {
 	isOperationSucceeded = nsgErr == nil
 }
 
-// initPodFinalizersStillPending reports whether init is in progress and recovered pod
-// deletions remain. Init completion requires pendingPodDeletions==0, and
-// CheckPendingPodDeletions swallows transient errors, so process() uses this to keep
-// retrying during init. Returns false post-init (steady-state behavior unchanged).
+// Only retry startup finalizers which are not already driven by a deferred BYO lookup.
 func (lu *LocationsUpdater) initPodFinalizersStillPending() bool {
 	dt := lu.diffTracker
 	if atomic.LoadInt32(&dt.isInitializing) != 1 {
@@ -374,7 +371,7 @@ func (lu *LocationsUpdater) initPodFinalizersStillPending() bool {
 	}
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
-	return len(dt.pendingPodDeletions) > 0
+	return dt.blockingPodDeletionsLocked() > 0
 }
 
 // deletionsPending reports whether Service or Pod deletions remain after processing already-drained entries.

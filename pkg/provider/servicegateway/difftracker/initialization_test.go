@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -665,6 +666,215 @@ func TestRecoverStuckFinalizers_NoIPPodUsesServiceDrainVerification(t *testing.T
 		assert.True(t, entry.VerifyServiceDrain)
 		assert.Empty(t, entry.Addresses)
 		assert.Equal(t, outboundServiceName("corp-egress"), entry.ServiceName)
+	}
+}
+
+func TestStartupEgressPublicationWaitsForCurrentOwners(t *testing.T) {
+	const host, service = "10.0.0.1", "payments-natgw"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gone := newEgressPod("gone", "ns", "payments", "node", "10.244.0.7", host, v1.PodRunning)
+	peer := newEgressPod("peer", "ns", "payments", "node", "10.244.0.8", host, v1.PodRunning)
+	serving := newEgressPod("serving", "ns", "payments", "node", "10.244.0.9", host, v1.PodRunning)
+	gone.UID, peer.UID, serving.UID = "departed", "current", "serving"
+	kube := fake.NewSimpleClientset(gone, peer, serving)
+	k8s := newK8sStateForSeeders()
+	if _, err := processK8sEgresses(ctx, kube, &k8s); !assert.NoError(t, err) {
+		return
+	}
+	const inbound = "sibling-lb"
+	addInboundIdentityToPod(&k8s, host, gone.Status.PodIP, inbound)
+	nrp := emptyNRPState()
+	nrp.LoadBalancers.Insert(inbound)
+	nrp.NATGateways.Insert(service)
+	nrp.Locations[host] = NRPLocation{Addresses: map[string]NRPAddress{
+		serving.Status.PodIP: {Services: utilsets.NewString(service)},
+	}}
+	m := newOutboundMocks(gomock.NewController(t))
+	dt, err := New(logr.Discard(), k8s, nrp, testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.NoError(t, dt.AddService(NewInboundServiceConfig(inbound, makeInboundConfig(80))))
+	dt.mu.Lock()
+	dt.beginInitializationLocked()
+	dt.mu.Unlock()
+	assert.NoError(t, kube.CoreV1().Pods("ns").Delete(ctx, gone.Name, metav1.DeleteOptions{}))
+	first := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+	addresses := first.Locations[host].Addresses
+	assert.ElementsMatch(t, []string{inbound}, addresses[gone.Status.PodIP].ServiceRef.UnsortedList())
+	assert.NotContains(t, addresses, serving.Status.PodIP, "do not withdraw the acknowledged owner during startup")
+	dt.UpdateLocationsAddresses(first)
+	dt.checkInitializationComplete()
+	assert.NoError(t, dt.WaitForInitialSync(ctx))
+	drainTrigger(dt.locationsUpdaterTrigger)
+	if !assert.NoError(t, dt.SetUpPodInformer(ctx.Done())) {
+		return
+	}
+	assert.NotEmpty(t, dt.locationsUpdaterTrigger, "replay must wake the first safe publication")
+	dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	addressesInNRP := dt.NRPResources.Locations[host].Addresses
+	assert.True(t, addressesInNRP[serving.Status.PodIP].Services.Has(service))
+	assert.True(t, addressesInNRP[peer.Status.PodIP].Services.Has(service))
+	assert.ElementsMatch(t, []string{inbound}, addressesInNRP[gone.Status.PodIP].Services.UnsortedList())
+}
+
+func TestStartupEgressReplayAfterEmptyList(t *testing.T) {
+	const host, a, b = "10.0.0.1", "alpha-natgw", "beta-natgw"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	kube := fake.NewSimpleClientset()
+	dt := newTestDiffTracker()
+	dt.kubeClient = kube
+	dt.beginInitializationLocked()
+	dt.checkInitializationComplete()
+	if !assert.NoError(t, dt.WaitForInitialSync(ctx)) {
+		return
+	}
+
+	first := unlabelledFinalizerPod(ptr.To("alpha"), "first", host)
+	other := unlabelledFinalizerPod(ptr.To("alpha"), "other", "10.244.0.9")
+	last := unlabelledFinalizerPod(ptr.To("beta"), "last", host)
+	first.Spec.HostNetwork, last.Spec.HostNetwork = true, true
+	first.Name, other.Name, last.Name = "a", "b", "c"
+	for _, pod := range []*v1.Pod{first, other, last} {
+		assert.NoError(t, kube.Tracker().Add(pod))
+	}
+	// Complete the first create while the handler is processing an unrelated initial ADD.
+	var completed atomic.Bool
+	kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == other.Name && completed.CompareAndSwap(false, true) {
+			dt.mu.Lock()
+			assert.True(t, dt.outboundAddressDesiredLocked(a, host))
+			assert.False(t, dt.outboundAddressDesiredLocked(b, host))
+			dt.NRPResources.NATGateways.Insert(a)
+			dt.mu.Unlock()
+			dt.OnServiceCreationComplete(a, true, nil)
+			diff := dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil)
+			assert.Empty(t, diff.Locations, "initial replay is not complete")
+			dt.UpdateLocationsAddresses(diff)
+		}
+		return false, nil, nil
+	})
+	if !assert.NoError(t, dt.SetUpPodInformer(ctx.Done())) {
+		return
+	}
+	assert.True(t, completed.Load())
+	dt.mu.Lock()
+	dt.NRPResources.NATGateways.Insert(b)
+	dt.mu.Unlock()
+	dt.OnServiceCreationComplete(b, true, nil)
+	for range 3 {
+		dt.CheckPendingPodDeletions(ctx)
+		dt.UpdateLocationsAddresses(dt.applyNICPoliciesToLocationSync(dt.GetSyncLocationsAddresses(), nil))
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	addresses := dt.NRPResources.Locations[host].Addresses
+	assert.NotContains(t, addresses, host, "neither claimant was previously serving")
+	assert.True(t, addresses[other.Status.PodIP].Services.Has(a))
+	assert.Empty(t, dt.pendingPodDeletions)
+}
+
+func TestStartupSharedEgressAddress(t *testing.T) {
+	const host, a, b = "10.0.0.1", "alpha-natgw", "beta-natgw"
+	for _, serving := range []string{"", a, b} {
+		t.Run("serving="+serving, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			first := newEgressPod("a", "ns", "alpha", "node", host, host, v1.PodRunning)
+			second := newEgressPod("b", "ns", "beta", "node", host, host, v1.PodRunning)
+			first.UID, second.UID = "first", "second"
+			first.Spec.HostNetwork, second.Spec.HostNetwork = true, true
+			kube := fake.NewSimpleClientset(first, second)
+			k8s := newK8sStateForSeeders()
+			_, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			nrp := emptyNRPState()
+			nrp.NATGateways.Insert(a, b)
+			if serving != "" {
+				nrp.Locations[host] = NRPLocation{Addresses: map[string]NRPAddress{host: {Services: utilsets.NewString(serving)}}}
+			}
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, nrp, testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			dt.beginInitializationLocked()
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+			dt.checkInitializationComplete()
+			if !assert.NoError(t, dt.WaitForInitialSync(ctx)) || !assert.NoError(t, dt.SetUpPodInformer(ctx.Done())) {
+				return
+			}
+			for range 3 {
+				dt.CheckPendingPodDeletions(ctx)
+			}
+			assert.Empty(t, dt.GetSyncLocationsAddresses().Locations)
+			dt.mu.Lock()
+			defer dt.mu.Unlock()
+			assert.Empty(t, dt.pendingServiceOps)
+			assert.Empty(t, dt.pendingPodDeletions)
+			assert.True(t, dt.outboundServiceHasLiveOrBufferedPodLocked(a))
+			assert.True(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+		})
+	}
+}
+
+func TestStartupSharedEgressRelabel(t *testing.T) {
+	const host, a, b = "10.0.0.1", "alpha-natgw", "beta-natgw"
+	for _, mode := range []string{"representative", "representative first", "nonrepresentative", "nonrepresentative first"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := newEgressPod("a", "ns", "alpha", "node", host, host, v1.PodRunning)
+			peer := newEgressPod("z", "ns", "alpha", "node", host, host, v1.PodRunning)
+			first.UID, peer.UID = "one", "two"
+			first.Spec.HostNetwork, peer.Spec.HostNetwork = true, true
+			moving, staying, target := first, peer, "beta"
+			if strings.HasPrefix(mode, "nonrepresentative") {
+				peer.Labels[consts.PodLabelServiceEgressGateway] = "beta"
+				moving, staying, target = peer, first, "alpha"
+			}
+			kube := fake.NewSimpleClientset(first, peer)
+			k8s := newK8sStateForSeeders()
+			_, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			nrp := emptyNRPState()
+			nrp.NATGateways.Insert(a, b)
+			nrp.Locations[host] = NRPLocation{Addresses: map[string]NRPAddress{host: {Services: utilsets.NewString(a)}}}
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, nrp, testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			current := moving.DeepCopy()
+			current.Labels[consts.PodLabelServiceEgressGateway] = target
+			_, err = kube.CoreV1().Pods("ns").Update(ctx, current, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			if strings.HasSuffix(mode, " first") {
+				dt.podInformerAddPod(current)
+				dt.podInformerAddPod(staying)
+			} else {
+				dt.podInformerAddPod(staying)
+				dt.podInformerAddPod(current)
+			}
+			for range 3 {
+				dt.CheckPendingPodDeletions(ctx)
+				assert.Empty(t, dt.GetSyncLocationsAddresses().Locations, "alpha still serves a live Pod")
+				dt.CheckPendingServiceDeletions()
+			}
+			assert.NotContains(t, dt.pendingServiceOps, a)
+			assert.True(t, dt.outboundServiceHasLiveOrBufferedPodLocked(a))
+			if target == "alpha" {
+				if op := dt.pendingServiceOps[b]; assert.NotNil(t, op, "the former beta owner left") {
+					assert.Equal(t, StateDeletionInProgress, op.State)
+				}
+			} else {
+				assert.True(t, dt.outboundServiceHasLiveOrBufferedPodLocked(b))
+				assert.NotContains(t, dt.pendingServiceOps, b)
+			}
+		})
 	}
 }
 
@@ -5214,6 +5424,1183 @@ func TestRecoverUnregisteredBYOLinks(t *testing.T) {
 			assert.Empty(t, dt.pendingServiceOps)
 			assert.Empty(t, dt.serviceUpdaterTrigger)
 			assert.Empty(t, dt.locationsUpdaterTrigger)
+		})
+	}
+}
+
+func TestStartupWithdrawalRetainsManagedCleanup(t *testing.T) {
+	const service, host, address = "payments-natgw", "10.0.0.1", "10.244.0.7"
+	for _, resource := range []string{"gateway", "v4", "v6", "none", "unmanaged", "foreign v4", "foreign v6"} {
+		t.Run(resource, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.K8sResources.Egresses.Insert(service)
+			assert.NoError(t, dt.UpdateK8sPod(UpdatePodInputType{PodOperation: Add, PublicOutboundIdentity: service,
+				PodKey: "ns/old", PodUID: "old", Location: host, Address: address}))
+			dt.reconcileServices(dt.GetSyncOperations(), nil)
+			nats, pips := utilsets.NewString(), utilsets.NewString()
+			switch resource {
+			case "gateway", "unmanaged":
+				nats.Insert(service)
+				if resource == "unmanaged" {
+					dt.NRPResources.UnmanagedNATGateways = utilsets.NewString(service)
+				}
+			case "v4", "v6", "foreign v4", "foreign v6":
+				name := PublicIPName(service)
+				if strings.HasSuffix(resource, "v6") {
+					name = PublicIPNameV6(service)
+				}
+				pip := &armnetwork.PublicIPAddress{Name: ptr.To(strings.ToUpper(name))}
+				if !strings.HasPrefix(resource, "foreign") {
+					pip.Tags = managedResourceTags()
+				}
+				pips = pipNamesInAzureFromList([]*armnetwork.PublicIPAddress{pip})
+			}
+			scheduleOrphanedResourceDeletions(dt, utilsets.NewString(), nats, pips)
+			dt.DeletePod(service, host, []string{address}, "ns", "old", "old")
+			dt.CheckPendingServiceDeletions()
+			if resource == "none" || resource == "unmanaged" || strings.HasPrefix(resource, "foreign") {
+				assert.False(t, dt.IsServiceTracked(service))
+			} else if assert.Contains(t, dt.pendingServiceOps, service) {
+				assert.Equal(t, StateDeletionInProgress, dt.pendingServiceOps[service].State)
+				assert.True(t, dt.pendingPodDeletions["ns/old"].waitsForService(service))
+			}
+		})
+	}
+}
+
+func TestUnregisteredBYOLinkWithSurvivingMember(t *testing.T) {
+	const raw = "shared"
+	service := outboundServiceName(raw)
+	for _, mode := range []string{"terminating", "no addresses", "completed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			peer := unlabelledFinalizerPod(ptr.To(raw), "active", "10.244.0.7")
+			peer.Spec.NodeName = "node"
+			peer.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			old := peer.DeepCopy()
+			old.Name, old.UID = "old", "departed"
+			old.Status.PodIP, old.Status.PodIPs = "10.244.0.8", nil
+			old.DeletionTimestamp = ptr.To(metav1.Now())
+			switch mode {
+			case "no addresses":
+				old.Status.PodIP = ""
+			case "completed":
+				old.DeletionTimestamp, old.Status.Phase = nil, v1.PodSucceeded
+			}
+			kube := fake.NewSimpleClientset(old, peer)
+			k8s := newK8sStateForSeeders()
+			listed, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			nat := byoNATGateway(raw)
+			nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(dt.config.ServiceGatewayResourceID())}
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).Return(nat, nil).Times(1)
+			deletions, err := dt.recoverUnregisteredBYOLinks(ctx, listed)
+			assert.NoError(t, err)
+			assert.Empty(t, deletions)
+			recoverStuckFinalizers(ctx, dt, nil, listed, nil, nil, nil)
+			dt.CheckPendingPodDeletions(ctx)
+			assert.Empty(t, dt.pendingPodDeletions, "the old UID cannot wait for a gateway still needed by its peer")
+			assert.Empty(t, dt.pendingServiceDeletions)
+			assert.True(t, dt.outboundPodExistsLocked(service, peer.Status.HostIP, peer.Status.PodIP))
+			got, err := kube.CoreV1().Pods("ns").Get(ctx, old.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.False(t, hasPodFinalizer(got))
+		})
+	}
+}
+
+func TestStartupBYODeclarationSurvivesSecondRestart(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	for _, mode := range []string{
+		"terminating", "completed", "absent", "already linked", "same declaration", "unprotected peer",
+		"later termination", "later completion", "later no IPs", "later shared", "later peer changed", "later peer replaced", "later many",
+		"later prior cleanup",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			old := unlabelledFinalizerPod(ptr.To(raw), "old", "10.244.0.7")
+			old.Spec.NodeName = "node"
+			old.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			if !strings.HasPrefix(mode, "later") {
+				old.DeletionTimestamp = ptr.To(metav1.Now())
+				if mode == "completed" {
+					old.Status.Phase, old.DeletionTimestamp = v1.PodSucceeded, nil
+				}
+			}
+			peer := unlabelledFinalizerPod(ptr.To(raw), "new", "10.244.0.8")
+			peer.Name, peer.Spec.NodeName = "peer", "node"
+			shared := mode == "same declaration" || mode == "later shared"
+			if shared || mode == "unprotected peer" || strings.HasPrefix(mode, "later peer") {
+				peer.Annotations = old.Annotations
+			}
+			if mode == "unprotected peer" {
+				peer.Finalizers = nil
+			}
+			kube := fake.NewSimpleClientset(old, peer)
+			if mode == "later many" {
+				for i := range 32 {
+					member := unlabelledFinalizerPod(ptr.To(raw), fmt.Sprint(i), fmt.Sprintf("10.244.1.%d", i+1))
+					member.Name, member.Spec.NodeName = fmt.Sprintf("additional-%d", i), "node"
+					assert.NoError(t, kube.Tracker().Add(member))
+				}
+			}
+			api := kube.CoreV1().Pods("ns")
+			m := newOutboundMocks(gomock.NewController(t))
+			cfg := testConfig()
+			available := mode == "already linked"
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).DoAndReturn(
+				func(context.Context, string, string, *string) (*armnetwork.NatGateway, error) {
+					if !available {
+						return nil, errors.New("read unavailable")
+					}
+					if mode == "absent" {
+						return nil, notFoundError()
+					}
+					nat := byoNATGateway(raw)
+					nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID())}
+					return nat, nil
+				}).AnyTimes()
+			restart := func() *DiffTracker {
+				k8s := newK8sStateForSeeders()
+				listed, err := processK8sEgresses(ctx, kube, &k8s)
+				assert.NoError(t, err)
+				dt, err := New(logr.Discard(), k8s, emptyNRPState(), cfg, m.factory, m.factory, &nsgTestCloud{}, kube)
+				assert.NoError(t, err)
+				_, err = dt.recoverUnregisteredBYOLinks(ctx, listed)
+				assert.NoError(t, err)
+				recoverStuckFinalizers(ctx, dt, nil, listed, nil, nil, nil)
+				dt.reconcileServices(dt.GetSyncOperations(), nil)
+				dt.CheckPendingPodDeletions(ctx)
+				return dt
+			}
+			dt := restart()
+			if strings.HasPrefix(mode, "later") {
+				if mode == "later prior cleanup" {
+					dt.NRPResources.NATGateways.Insert("prior-natgw")
+					moved := old.DeepCopy()
+					moved.Labels[consts.PodLabelServiceEgressGateway] = "prior"
+					moved.Annotations = nil
+					_, err := api.Update(ctx, moved, metav1.UpdateOptions{})
+					assert.NoError(t, err)
+					dt.reconcileEgressPodUpdate(old, moved)
+					assert.True(t, dt.outboundAddressDesiredLocked("prior-natgw", old.Status.PodIP))
+					_, err = api.Update(ctx, old, metav1.UpdateOptions{})
+					assert.NoError(t, err)
+					dt.reconcileEgressPodUpdate(moved, old)
+					assert.True(t, dt.outboundAddressDesiredLocked(service, old.Status.PodIP))
+				}
+				if strings.HasPrefix(mode, "later peer") {
+					updated := peer.DeepCopy()
+					updated.Annotations = nil
+					if mode == "later peer replaced" {
+						updated.UID = "replacement"
+					}
+					assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), updated, "ns"))
+					dt.reconcileEgressPodUpdate(peer, updated)
+				}
+				departing := old.DeepCopy()
+				departing.DeletionTimestamp = ptr.To(metav1.Now())
+				switch mode {
+				case "later completion":
+					departing.Status.Phase, departing.DeletionTimestamp = v1.PodSucceeded, nil
+				case "later no IPs":
+					departing.Status.PodIP, departing.Status.PodIPs, departing.Status.HostIP = "", nil, ""
+				}
+				_, err := api.Update(ctx, departing, metav1.UpdateOptions{})
+				assert.NoError(t, err)
+				kube.ClearActions()
+				dt.reconcileEgressPodUpdate(old, departing)
+				dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+				dt.CheckPendingPodDeletions(ctx)
+				if mode == "later prior cleanup" {
+					dt.CheckPendingServiceDeletions()
+					if op := dt.pendingServiceOps["prior-natgw"]; assert.NotNil(t, op) {
+						assert.Equal(t, StateDeletionInProgress, op.State)
+					}
+					completeEgressCleanup(t, dt, "prior-natgw")
+					dt.OnServiceCreationComplete("prior-natgw", true, nil)
+					dt.CheckPendingPodDeletions(ctx)
+				}
+				if mode == "later many" {
+					for _, action := range kube.Actions() {
+						if get, ok := action.(k8stesting.GetAction); ok {
+							assert.Equal(t, old.Name, get.GetName(), "unannotated peers are not alternative declarations")
+						}
+					}
+				}
+				assert.False(t, dt.outboundAddressDesiredLocked(service, old.Status.PodIP))
+			}
+			current, err := api.Get(ctx, old.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			if !assert.Equal(t, !shared, hasPodFinalizer(current), "only another protected declaration permits early release") {
+				return
+			}
+			if !hasPodFinalizer(current) {
+				assert.NoError(t, api.Delete(ctx, old.Name, metav1.DeleteOptions{}))
+			}
+			assert.True(t, dt.outboundAddressDesiredLocked(service, peer.Status.PodIP))
+			available = true
+			dt = restart()
+			if mode != "absent" {
+				assert.Equal(t, byoNATGatewayARMID(raw), dt.byoNATGatewayID(service))
+				dt.NRPResources.NATGateways.Insert(service)
+				dt.OnServiceCreationComplete(service, true, nil)
+			}
+			dt.CheckPendingPodDeletions(ctx)
+			assert.Empty(t, dt.pendingPodDeletions)
+			if !shared {
+				current, err = api.Get(ctx, old.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.Equal(t, []string{"example.com/keep"}, current.Finalizers)
+			}
+		})
+	}
+}
+
+func TestStartupBYOPeerHandoff(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	for _, tc := range []struct {
+		change    string
+		later     bool
+		surviving bool
+	}{
+		{change: "annotation"},
+		{change: "identity"},
+		{change: "finalizer"},
+		{change: "replacement"},
+		{change: "terminating"},
+		{change: "read failure"},
+		{change: "annotation", later: true, surviving: true},
+		{change: "two changes", later: true, surviving: true},
+		{change: "replacement", later: true, surviving: true},
+		{change: "terminating", later: true, surviving: true},
+	} {
+		t.Run(fmt.Sprintf("%s/later=%t", tc.change, tc.later), func(t *testing.T) {
+			ctx := context.Background()
+			member := func(name, address string) *v1.Pod {
+				pod := unlabelledFinalizerPod(ptr.To(raw), name, address)
+				pod.Name, pod.Spec.NodeName = name, "node"
+				pod.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+				return pod
+			}
+			old := member("a-departing", "10.244.0.7")
+			if !tc.later {
+				old.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			peer := member("peer", "10.244.0.8")
+			survivor := member("other", "10.244.0.9")
+			if !tc.surviving {
+				survivor.Annotations = nil
+			}
+			kube := fake.NewSimpleClientset(old, peer, survivor)
+			second := member("peer-two", "10.244.0.10")
+			if tc.change == "two changes" {
+				assert.NoError(t, kube.Tracker().Add(second))
+			}
+			k8s := newK8sStateForSeeders()
+			list, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			assert.NoError(t, err)
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).Return(nil, errors.New("discovery unavailable")).Times(1)
+			_, err = dt.recoverUnregisteredBYOLinks(ctx, list)
+			assert.NoError(t, err)
+			recoverStuckFinalizers(ctx, dt, nil, list, nil, nil, nil)
+			dt.reconcileServices(dt.GetSyncOperations(), nil)
+			next := peer.DeepCopy()
+			switch tc.change {
+			case "annotation", "two changes":
+				next.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup] = "different-rg"
+			case "identity":
+				next.Labels[consts.PodLabelServiceEgressGateway] = "other"
+			case "finalizer":
+				next.Finalizers = nil
+			case "replacement":
+				next.UID = "replacement"
+			case "terminating":
+				next.DeletionTimestamp = ptr.To(metav1.Now())
+			case "read failure":
+				kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == peer.Name {
+						return true, nil, errors.New("read unavailable")
+					}
+					return false, nil, nil
+				})
+			}
+			resource := v1.SchemeGroupVersion.WithResource("pods")
+			assert.NoError(t, kube.Tracker().Update(resource, next, "ns"))
+			if tc.later {
+				dt.reconcileEgressPodUpdate(peer, next)
+				if tc.change == "two changes" {
+					changed := second.DeepCopy()
+					changed.Annotations = nil
+					assert.NoError(t, kube.Tracker().Update(resource, changed, "ns"))
+					dt.reconcileEgressPodUpdate(second, changed)
+				}
+				departing := old.DeepCopy()
+				departing.DeletionTimestamp = ptr.To(metav1.Now())
+				assert.NoError(t, kube.Tracker().Update(resource, departing, "ns"))
+				dt.reconcileEgressPodUpdate(old, departing)
+			}
+			dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+			dt.CheckPendingPodDeletions(ctx)
+			api := kube.CoreV1().Pods("ns")
+			current, err := api.Get(ctx, old.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.Equal(t, !tc.surviving, hasPodFinalizer(current), "only a current, protected declaration can replace the departing owner")
+			assert.True(t, dt.outboundAddressDesiredLocked(service, survivor.Status.PodIP))
+			kube.ClearActions()
+			dt.CheckPendingPodDeletions(ctx)
+			assert.Empty(t, kube.Actions(), "the next location pass must not poll peers")
+			dt.NRPResources.NATGateways.Insert(service)
+			dt.OnServiceCreationComplete(service, true, nil)
+			dt.CheckPendingPodDeletions(ctx)
+			current, err = api.Get(ctx, old.Name, metav1.GetOptions{})
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"example.com/keep"}, current.Finalizers)
+			assert.Empty(t, dt.pendingPodDeletions)
+		})
+	}
+}
+
+func TestStartupBYOLinkRequiresRecoverableOwner(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{"crash", "failed protection", "already protected", "label withdrawn"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			pod := unlabelledFinalizerPod(ptr.To(raw), "member", "10.244.0.7")
+			pod.Spec.NodeName = "node"
+			pod.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			if mode != "already protected" {
+				pod.Finalizers = []string{"example.com/keep"}
+			}
+			kube := fake.NewSimpleClientset(pod)
+			api := kube.CoreV1().Pods("ns")
+			m := newOutboundMocks(gomock.NewController(t))
+			start := func() (*DiffTracker, *v1.PodList) {
+				k8s := newK8sStateForSeeders()
+				pods, err := processK8sEgresses(ctx, kube, &k8s)
+				assert.NoError(t, err)
+				dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+				assert.NoError(t, err)
+				dt.reconcileServices(dt.GetSyncOperations(), nil)
+				return dt, pods
+			}
+			dt, _ := start()
+			if mode == "failed protection" {
+				kube.PrependReactor("update", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("pod update unavailable")
+				})
+			}
+			nat := byoNATGateway(raw)
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).Return(nat, nil).AnyTimes()
+			m.nat.EXPECT().Get(gomock.Any(), "rg", service, nil).Return(nil, notFoundError()).AnyTimes()
+			m.pip.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).AnyTimes()
+			links := 0
+			m.nat.EXPECT().CreateOrUpdate(gomock.Any(), byoNATGatewayRG, raw, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _, _ string, gateway armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+					current, err := api.Get(ctx, pod.Name, metav1.GetOptions{})
+					assert.NoError(t, err)
+					assert.True(t, hasPodFinalizer(current))
+					assert.Contains(t, current.Finalizers, "example.com/keep")
+					assert.Equal(t, dt.config.ServiceGatewayResourceID(), natGatewayServiceGatewayID(&gateway))
+					links++
+					*nat = gateway
+					return nil, errors.New("lost response before SGW registration")
+				}).MaxTimes(1)
+			if mode == "label withdrawn" {
+				var read atomic.Bool
+				kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if read.CompareAndSwap(false, true) {
+						gone := pod.DeepCopy()
+						gone.Labels = nil
+						assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), gone, "ns"))
+						return true, pod.DeepCopy(), nil
+					}
+					return false, nil, nil
+				})
+			}
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			updater.processBatch()
+			updater.wg.Wait()
+			if mode == "failed protection" || mode == "label withdrawn" {
+				assert.Zero(t, links)
+				assert.Empty(t, dt.byoNATGatewayID(service))
+				if mode == "failed protection" {
+					assert.True(t, dt.IsServiceTracked(service))
+				}
+				return
+			}
+			assert.Equal(t, 1, links)
+			restarted, list := start()
+			recovered, err := restarted.recoverUnregisteredBYOLinks(ctx, list)
+			assert.NoError(t, err)
+			assert.Empty(t, recovered)
+			assert.Equal(t, byoNATGatewayARMID(raw), restarted.byoNATGatewayID(service))
+			current := list.Items[0].DeepCopy()
+			current.Labels = nil
+			_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			restarted.podInformerRemovePod(&list.Items[0])
+			if pending := restarted.pendingPodDeletions["ns/p"]; assert.NotNil(t, pending) {
+				assert.True(t, pending.waitsForService(service))
+			}
+		})
+	}
+}
+
+func TestStartupEgressRelabelDuringMemberLookup(t *testing.T) {
+	for _, tc := range []struct {
+		label       string
+		replacement bool
+		admitted    bool
+	}{
+		{label: "default"},
+		{label: "default-natgw"},
+		{label: "DEFAULT-NATGW", replacement: true},
+		{label: "default-natgw2", admitted: true},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				pod := newEgressPod("p", "ns", "payments", "node", "10.244.0.7", "10.0.0.1", v1.PodRunning)
+				pod.UID = "old"
+				if !tc.replacement {
+					pod.Finalizers = []string{"example.com/keep", ServiceGatewayPodCleanupFinalizer}
+				}
+				other := newEgressPod("q", "ns", "separate", "node", "10.244.0.8", pod.Status.HostIP, v1.PodRunning)
+				other.UID = "other"
+				node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"},
+					Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: pod.Status.HostIP}}}}
+				kube := fake.NewSimpleClientset(pod, other, node)
+				var changed atomic.Bool
+				kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == pod.Name && changed.CompareAndSwap(false, true) {
+						next := pod.DeepCopy()
+						next.Labels[consts.PodLabelServiceEgressGateway] = tc.label
+						if tc.replacement {
+							next.UID = "new"
+						}
+						assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), next, "ns"))
+					}
+					return false, nil, nil
+				})
+				clients := newInitClients(t, nil, nil)
+				nat := clients.factory.GetNatGatewayClient().(*mock_natgatewayclient.MockInterface)
+				nat.EXPECT().Get(gomock.Any(), "rg", "separate-natgw", nil).Return(nil, notFoundError())
+				nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "separate-natgw", gomock.Any()).Return(nil, nil)
+				target := outboundServiceName(tc.label)
+				if tc.admitted {
+					nat.EXPECT().Get(gomock.Any(), "rg", target, nil).Return(nil, notFoundError())
+					nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", target, gomock.Any()).Return(nil, nil)
+				}
+				dt, err := InitializeFromCluster(ctx, testConfig(), clients.factory, clients.factory, &nsgTestCloud{}, kube)
+				if !assert.NoError(t, err, "a rejected replacement cannot block startup") {
+					return
+				}
+				defer func() {
+					cancel()
+					synctest.Wait()
+					cleanupOnError(dt)
+				}()
+				synctest.Wait()
+				assert.True(t, changed.Load())
+				assert.True(t, dt.InitialSyncDone)
+				assert.False(t, dt.IsServiceTracked("payments-natgw"))
+				assert.True(t, dt.NRPResources.NATGateways.Has("separate-natgw"))
+				assert.Equal(t, tc.admitted, dt.NRPResources.NATGateways.Has(target))
+				assert.Empty(t, dt.pendingPodDeletions)
+				current, err := kube.CoreV1().Pods("ns").Get(ctx, pod.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.Equal(t, tc.admitted, hasPodFinalizer(current))
+				if !tc.replacement {
+					assert.Contains(t, current.Finalizers, "example.com/keep")
+				}
+			})
+		})
+	}
+}
+
+func TestActiveBYODiscoveryRetry(t *testing.T) {
+	for _, mode := range []string{"first read", "no properties", "continued outage", "withdrawal during outage", "unlink read", "recovered unlink read", "healthy"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer cancel()
+				first := newEgressPod("p", "ns", "payments", "node", "10.244.0.7", "10.0.0.1", v1.PodRunning)
+				first.UID = "old"
+				first.Finalizers = []string{ServiceGatewayPodCleanupFinalizer}
+				first.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+				other := newEgressPod("q", "ns", "separate", "node", "10.244.0.8", first.Status.HostIP, v1.PodRunning)
+				other.UID = "other"
+				node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"},
+					Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: first.Status.HostIP}}}}
+				kube := fake.NewSimpleClientset(first, other, node)
+				cfg := testConfig()
+				clients := newInitClients(t, nil, nil)
+				nat := clients.factory.GetNatGatewayClient().(*mock_natgatewayclient.MockInterface)
+				nat.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
+				nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "separate-natgw", gomock.Any()).Return(nil, nil).MaxTimes(1)
+				var reads atomic.Int32
+				var unavailable atomic.Bool
+				unlinkFailure := strings.HasSuffix(mode, "unlink read")
+				withdrawing := mode == "withdrawal during outage" || unlinkFailure
+				unavailable.Store(mode == "continued outage" || withdrawing)
+				if withdrawing {
+					var changed atomic.Bool
+					kube.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						if action.(k8stesting.ListAction).GetListRestrictions().Labels.String() == "" && changed.CompareAndSwap(false, true) {
+							now := first.DeepCopy()
+							now.Labels = nil
+							assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), now, "ns"))
+						}
+						return false, nil, nil
+					})
+				}
+				nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, "payments", nil).DoAndReturn(
+					func(context.Context, string, string, *string) (*armnetwork.NatGateway, error) {
+						gateway := byoNATGateway("payments")
+						gateway.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID())}
+						attempt := reads.Add(1)
+						if unavailable.Load() && (!unlinkFailure || mode == "unlink read" && attempt != 1 || mode == "recovered unlink read" && attempt != 2) {
+							return nil, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+						}
+						if attempt == 1 {
+							switch mode {
+							case "first read":
+								return nil, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+							case "no properties":
+								gateway.Properties = nil
+							}
+						}
+						return gateway, nil
+					}).AnyTimes()
+				var writes atomic.Int32
+				nat.EXPECT().CreateOrUpdate(gomock.Any(), byoNATGatewayRG, "payments", gomock.Any()).DoAndReturn(
+					func(_ context.Context, _, _ string, value armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+						writes.Add(1)
+						assert.Equal(t, withdrawing, natGatewayServiceGatewayID(&value) == "")
+						return &value, nil
+					}).MaxTimes(1)
+				dt, err := InitializeFromCluster(ctx, cfg, clients.factory, clients.factory, &nsgTestCloud{}, kube)
+				if !assert.NoError(t, err, "a transient read for an active identity must not abort CCM startup") {
+					return
+				}
+				defer func() {
+					cancel()
+					synctest.Wait()
+					cleanupOnError(dt)
+				}()
+				synctest.Wait()
+				assert.True(t, dt.InitialSyncDone)
+				assert.True(t, dt.NRPResources.NATGateways.Has("separate-natgw"))
+				if unavailable.Load() {
+					assert.False(t, dt.NRPResources.NATGateways.Has("payments-natgw"))
+					if unlinkFailure {
+						assert.Equal(t, byoNATGatewayARMID("payments"), dt.byoNATGatewayID("payments-natgw"))
+					} else {
+						assert.Empty(t, dt.byoNATGatewayID("payments-natgw"))
+					}
+					assert.Zero(t, writes.Load())
+					if op := dt.pendingServiceOps["payments-natgw"]; assert.NotNil(t, op) {
+						assert.False(t, op.RetriesExhausted)
+					}
+					if withdrawing {
+						pod, getErr := kube.CoreV1().Pods("ns").Get(ctx, first.Name, metav1.GetOptions{})
+						assert.NoError(t, getErr)
+						assert.True(t, hasPodFinalizer(pod))
+						assert.True(t, dt.HasPendingPodDeletion("ns", first.Name, "old"))
+					}
+					unavailable.Store(false)
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				assert.Equal(t, int32(1), writes.Load())
+				if withdrawing {
+					assert.False(t, dt.IsServiceTracked("payments-natgw"))
+					assert.Empty(t, dt.byoNATGatewayID("payments-natgw"))
+					pod, getErr := kube.CoreV1().Pods("ns").Get(ctx, first.Name, metav1.GetOptions{})
+					assert.NoError(t, getErr)
+					assert.False(t, hasPodFinalizer(pod))
+				} else {
+					assert.True(t, dt.NRPResources.NATGateways.Has("payments-natgw"))
+					assert.Equal(t, byoNATGatewayARMID("payments"), dt.byoNATGatewayID("payments-natgw"))
+				}
+				assert.Empty(t, dt.pendingPodDeletions)
+				dt.serviceUpdater.mu.Lock()
+				defer dt.serviceUpdater.mu.Unlock()
+				assert.Empty(t, dt.serviceUpdater.retryTimers)
+			})
+		})
+	}
+}
+
+func TestActiveBYODiscoveryWaitsForDrain(t *testing.T) {
+	const service, address = "payments-natgw", "10.244.0.7"
+	for _, mode := range []string{"drained", "pending ACK", "unknown write", "another address", "another UID", "second service", "first attempt"} {
+		t.Run(mode, func(t *testing.T) {
+			pod := unlabelledFinalizerPod(ptr.To("payments"), "old", address)
+			pod.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			m := newOutboundMocks(gomock.NewController(t))
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, "payments", nil).Return(nil, errors.New("lookup unavailable"))
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = testConfig(), m.factory
+			dt.K8sResources.Egresses.Insert(service)
+			if _, err := dt.recoverUnregisteredBYOLinks(context.Background(), &v1.PodList{Items: []v1.Pod{*pod}}); !assert.NoError(t, err) {
+				return
+			}
+			dt.beginInitializationLocked()
+			op := &ServiceOperationState{
+				ServiceName: service, Config: NewOutboundServiceConfig(service, nil), State: StateDeletionInProgress,
+				RetryCount: maxServiceRetries, RetriesExhausted: true, NextRetryAt: time.Now().Add(parkReArmCooldown),
+			}
+			dt.pendingServiceOps[service] = op
+			pending := &PendingPodDeletion{Namespace: "ns", Name: "p", UID: "old", ServiceName: service, IsLastPod: true, Addresses: []string{address}}
+			switch mode {
+			case "pending ACK":
+				pending.LocationSyncPending = true
+			case "unknown write":
+				dt.pendingLocationUpdates[pod.Status.HostIP] = NRPLocation{Addresses: map[string]NRPAddress{address: {Services: utilsets.NewString(service)}}}
+			case "another address":
+				dt.pendingLocationUpdates[pod.Status.HostIP] = NRPLocation{Addresses: map[string]NRPAddress{"10.244.0.9": {Services: utilsets.NewString(service)}}}
+			case "another UID":
+				pending = pending.withUID(&PendingPodDeletion{Namespace: "ns", Name: "p", UID: "new", ResolutionPending: true})
+			case "second service":
+				pending = pending.withCleanup("another-natgw", podCleanupState{WaitForServiceDeletion: true})
+			case "first attempt":
+				resetRetryStateLocked(op)
+			}
+			dt.pendingPodDeletions["ns/p"] = pending
+			lu := &LocationsUpdater{diffTracker: dt}
+			assert.Equal(t, mode != "drained", lu.initPodFinalizersStillPending())
+			dt.checkInitializationComplete()
+			assert.Equal(t, mode == "drained", atomic.LoadInt32(&dt.isInitializing) == 0)
+			assert.True(t, dt.HasPendingPodDeletion("ns", "p", "old"))
+		})
+	}
+}
+
+func TestActiveBYODiscoveryRequiresConfirmedSelection(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	for _, mode := range []string{"403", "locked", "503 then 403", "conflict resolves", "both initially linked", "empty link", "empty ID", "wrong gateway"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			first := unlabelledFinalizerPod(ptr.To(raw), "first", "10.244.0.7")
+			first.Spec.NodeName = "node"
+			first.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			kube := fake.NewSimpleClientset(first)
+			conflict := mode == "conflict resolves" || mode == "both initially linked"
+			if conflict {
+				other := unlabelledFinalizerPod(ptr.To(raw), "second", "10.244.0.8")
+				other.Name, other.Spec.NodeName = "second", "node"
+				other.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: "another-rg"}
+				assert.NoError(t, kube.Tracker().Add(other))
+			}
+			k8s := newK8sStateForSeeders()
+			list, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			recovered := false
+			reads := make(map[string]int)
+			m.nat.EXPECT().Get(gomock.Any(), gomock.Any(), raw, nil).DoAndReturn(
+				func(_ context.Context, group, _ string, _ *string) (*armnetwork.NatGateway, error) {
+					reads[group]++
+					if !recovered {
+						switch mode {
+						case "empty link", "empty ID", "wrong gateway":
+							nat := byoNATGateway(raw)
+							nat.Properties.ServiceGateway = &armnetwork.SubResource{}
+							if mode == "empty ID" {
+								nat.Properties.ServiceGateway.ID = ptr.To("")
+							}
+							if mode == "wrong gateway" {
+								nat.ID = ptr.To(byoNATGatewayARMID("different"))
+								nat.Properties.ServiceGateway.ID = ptr.To(dt.config.ServiceGatewayResourceID())
+							}
+							return nat, nil
+						}
+						if reads[group] == 1 && (mode == "503 then 403" || mode == "conflict resolves" && group == "another-rg") {
+							return nil, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+						}
+						if mode == "locked" {
+							return nil, &azcore.ResponseError{StatusCode: http.StatusConflict, ErrorCode: "ScopeLocked"}
+						}
+						if !conflict {
+							return nil, &azcore.ResponseError{StatusCode: http.StatusForbidden}
+						}
+					}
+					nat := byoNATGateway(raw)
+					nat.ID = ptr.To(fmt.Sprintf(consts.NatGatewayIDTemplate, "sub", group, raw))
+					if !recovered || !conflict || group != byoNATGatewayRG {
+						nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(dt.config.ServiceGatewayResourceID())}
+					}
+					return nat, nil
+				}).AnyTimes()
+			_, err = dt.recoverUnregisteredBYOLinks(ctx, list)
+			if !assert.NoError(t, err) {
+				return
+			}
+			dt.reconcileServices(dt.GetSyncOperations(), nil)
+			current := first.DeepCopy()
+			current.Annotations = nil
+			_, err = kube.CoreV1().Pods("ns").Update(ctx, current, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			managedReads := 0
+			m.nat.EXPECT().Get(gomock.Any(), "rg", service, nil).DoAndReturn(
+				func(context.Context, string, string, *string) (*armnetwork.NatGateway, error) {
+					managedReads++
+					return nil, notFoundError()
+				}).AnyTimes()
+			u := newTestServiceUpdater(dt)
+			_, _, err = u.resolveBYONATGateway(ctx, service, "", "")
+			assert.Error(t, err, "neither an unreadable nor a conflicting link permits managed fallback")
+			assert.Zero(t, managedReads)
+			recovered = true
+			nat, _, err := u.resolveBYONATGateway(ctx, service, "", "")
+			if !assert.NoError(t, err) || !assert.NotNil(t, nat) {
+				return
+			}
+			group := byoNATGatewayRG
+			if conflict {
+				group = "another-rg"
+			}
+			want := fmt.Sprintf(consts.NatGatewayIDTemplate, "sub", group, raw)
+			assert.Equal(t, want, derefString(nat.ID))
+			assert.Equal(t, want, dt.byoNATGatewayID(service))
+		})
+	}
+}
+
+func TestActiveBYODiscoveryPreemptedManagedWrite(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	ctx := context.Background()
+	pod := unlabelledFinalizerPod(ptr.To(raw), "old", "10.244.0.7")
+	pod.Spec.NodeName = "node"
+	pod.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+	kube := fake.NewSimpleClientset(pod)
+	k8s := newK8sStateForSeeders()
+	list, err := processK8sEgresses(ctx, kube, &k8s)
+	assert.NoError(t, err)
+	m := newOutboundMocks(gomock.NewController(t))
+	dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+	if !assert.NoError(t, err) {
+		return
+	}
+	m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).Return(nil, errors.New("read unavailable"))
+	if _, err = dt.recoverUnregisteredBYOLinks(ctx, list); !assert.NoError(t, err) {
+		return
+	}
+	dt.reconcileServices(dt.GetSyncOperations(), nil)
+	api := kube.CoreV1().Pods("ns")
+	current := pod.DeepCopy()
+	current.Annotations = nil
+	_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+	assert.NoError(t, err)
+	m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).Return(nil, notFoundError())
+	m.nat.EXPECT().Get(gomock.Any(), "rg", service, nil).Return(nil, notFoundError()).Times(2)
+	name := PublicIPName(service)
+	m.pip.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError())
+	m.pip.EXPECT().CreateOrUpdate(gomock.Any(), "rg", name, gomock.Any()).DoAndReturn(
+		func(context.Context, string, string, armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+			gone := current.DeepCopy()
+			gone.Labels = nil
+			_, updateErr := api.Update(ctx, gone, metav1.UpdateOptions{})
+			assert.NoError(t, updateErr)
+			dt.podInformerRemovePod(current)
+			return nil, errors.New("lost response after successful PUT")
+		})
+	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil)
+	m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Return(notFoundError())
+	m.pip.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&armnetwork.PublicIPAddress{
+		Name: &name, Tags: managedResourceTags(), Etag: ptr.To("owned"),
+	}, nil)
+	m.pip.EXPECT().Get(gomock.Any(), "rg", PublicIPNameV6(service), nil).Return(nil, notFoundError())
+	var deleted bool
+	m.pip.EXPECT().Delete(gomock.Any(), "rg", name).DoAndReturn(func(context.Context, string, string) error {
+		deleted = true
+		return nil
+	})
+	u := newTestServiceUpdater(dt)
+	u.onComplete = dt.OnServiceCreationComplete
+	u.processBatch()
+	u.wg.Wait()
+	dt.CheckPendingServiceDeletions()
+	u.processBatch()
+	u.wg.Wait()
+	assert.True(t, deleted, "the negative BYO lookup preceded a managed write")
+	assert.False(t, dt.IsServiceTracked(service))
+	assert.Empty(t, dt.pendingPodDeletions)
+}
+
+func TestActiveBYODiscoveryDeniedDuringRecreation(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	backoff := finalizerRetryBackoff
+	finalizerRetryBackoff.Steps = 1
+	t.Cleanup(func() { finalizerRetryBackoff = backoff })
+	for _, mode := range []string{
+		"buffered", "during read", "during release", "locked", "departed", "in flight",
+		"pending", "pending locked", "pending gone", "pending relabel", "pending replacement", "pending two",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			pod := unlabelledFinalizerPod(ptr.To(raw), "old", "10.244.0.7")
+			pod.Spec.NodeName = "node"
+			pod.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			kube := fake.NewSimpleClientset(pod)
+			k8s := newK8sStateForSeeders()
+			list, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			next := unlabelledFinalizerPod(ptr.To(raw), "next", "10.244.0.8")
+			next.Name = "next"
+			add := func() {
+				assert.NoError(t, kube.Tracker().Add(next))
+				dt.AddPodWithUID(service, "ns/next", "next", next.Status.HostIP, next.Status.PodIP)
+			}
+			reads := 0
+			available := false
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).DoAndReturn(
+				func(context.Context, string, string, *string) (*armnetwork.NatGateway, error) {
+					reads++
+					if reads == 1 {
+						return nil, errors.New("startup lookup unavailable")
+					}
+					if reads == 2 && mode == "during read" {
+						add()
+					}
+					if available {
+						nat := byoNATGateway(raw)
+						nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(dt.config.ServiceGatewayResourceID())}
+						return nat, nil
+					}
+					if mode == "locked" || mode == "pending locked" {
+						return nil, &azcore.ResponseError{StatusCode: http.StatusConflict, ErrorCode: "ScopeLocked"}
+					}
+					return nil, &azcore.ResponseError{StatusCode: http.StatusForbidden}
+				}).AnyTimes()
+			_, err = dt.recoverUnregisteredBYOLinks(ctx, list)
+			if !assert.NoError(t, err) {
+				return
+			}
+			dt.reconcileServices(dt.GetSyncOperations(), nil)
+			old := pod.DeepCopy()
+			old.Labels = nil
+			_, err = kube.CoreV1().Pods("ns").Update(ctx, old, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			dt.podInformerRemovePod(pod)
+			dt.CheckPendingServiceDeletions()
+			pending := strings.HasPrefix(mode, "pending")
+			unavailable := pending
+			if pending {
+				kube.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if unavailable && action.(k8stesting.GetAction).GetName() != pod.Name {
+						return true, nil, errors.New("registration unavailable")
+					}
+					return false, nil, nil
+				})
+				assert.NoError(t, kube.Tracker().Add(next))
+				dt.podInformerAddPod(next)
+				if mode == "pending two" {
+					peer := unlabelledFinalizerPod(ptr.To(raw), "peer", "10.244.0.9")
+					peer.Name = "peer"
+					assert.NoError(t, kube.Tracker().Add(peer))
+					dt.podInformerAddPod(peer)
+				}
+				assert.Empty(t, dt.pendingPods[service])
+			}
+			var finishAdd func()
+			switch mode {
+			case "buffered", "locked":
+				add()
+			case "in flight":
+				next.Status.PodIPs = append(next.Status.PodIPs, v1.PodIP{IP: "fd00::8"})
+				assert.NoError(t, kube.Tracker().Add(next))
+				resume, done := make(chan struct{}), make(chan struct{})
+				barrier := &podRegistrationBarrier{EventRecorder: record.NewFakeRecorder(4), entered: make(chan struct{}), proceed: resume}
+				dt.eventRecorder = barrier
+				finishAdd = sync.OnceFunc(func() { close(resume); <-done })
+				defer finishAdd()
+				go func() {
+					defer close(done)
+					dt.podInformerAddPod(next)
+				}()
+				select {
+				case <-barrier.entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("registration did not reach the pre-publication barrier")
+				}
+			case "during release":
+				kube.PrependReactor("update", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					add()
+					return false, nil, nil
+				})
+			}
+			u := newTestServiceUpdater(dt)
+			u.onComplete = dt.OnServiceCreationComplete
+			u.processBatch()
+			u.wg.Wait()
+			if pending || finishAdd != nil {
+				assert.False(t, dt.IsServiceTracked(service), "no confirmed Pod requires a running operation yet")
+				assert.Empty(t, dt.pendingServiceDeletions)
+				assert.Empty(t, u.retryTimers)
+			}
+			if finishAdd != nil {
+				finishAdd()
+			}
+			if pending {
+				unavailable = false
+				switch mode {
+				case "pending gone", "pending two":
+					assert.NoError(t, kube.CoreV1().Pods("ns").Delete(ctx, next.Name, metav1.DeleteOptions{}))
+				case "pending relabel", "pending replacement":
+					moved := next.DeepCopy()
+					moved.Labels[consts.PodLabelServiceEgressGateway] = "another"
+					dt.NRPResources.NATGateways.Insert("another-natgw")
+					if mode == "pending replacement" {
+						moved.UID = "replacement"
+					}
+					_, err = kube.CoreV1().Pods("ns").Update(ctx, moved, metav1.UpdateOptions{})
+					assert.NoError(t, err)
+					if mode == "pending replacement" {
+						dt.reconcileEgressPodUpdate(next, moved)
+					}
+				}
+				dt.CheckPendingPodDeletions(ctx)
+				assert.Empty(t, dt.pendingPodDeletions)
+			}
+			if mode == "departed" || mode == "pending gone" || mode == "pending relabel" || mode == "pending replacement" {
+				assert.False(t, dt.IsServiceTracked(service))
+				assert.Empty(t, dt.pendingPodDeletions)
+				assert.Empty(t, dt.pendingBYOLinks)
+				return
+			}
+			m.nat.EXPECT().Get(gomock.Any(), "rg", service, nil).Return(nil, notFoundError()).MaxTimes(1)
+			_, _, err = u.resolveBYONATGateway(ctx, service, "", "")
+			if !assert.Error(t, err, "a manual-cleanup exception cannot authorize managed fallback") {
+				return
+			}
+			available = true
+			nat, _, err := u.resolveBYONATGateway(ctx, service, "", "")
+			if assert.NoError(t, err) && assert.NotNil(t, nat) {
+				assert.Equal(t, byoNATGatewayARMID(raw), derefString(nat.ID))
+				assert.Empty(t, dt.pendingBYOLinks)
+			}
+		})
+	}
+}
+
+func TestActiveBYODiscoveryWithdrawal(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	for _, mode := range []string{"linked", "detached", "gone", "foreign", "during lookup", "cleanup retry"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				pod := unlabelledFinalizerPod(ptr.To(raw), "old", "10.244.0.7")
+				pod.Spec.NodeName = "node"
+				pod.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+				kube := fake.NewSimpleClientset(pod)
+				api := kube.CoreV1().Pods("ns")
+				k8s := newK8sStateForSeeders()
+				list, err := processK8sEgresses(ctx, kube, &k8s)
+				assert.NoError(t, err)
+				m := newOutboundMocks(gomock.NewController(t))
+				dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+				if !assert.NoError(t, err) {
+					return
+				}
+				withdraw := func() {
+					current := pod.DeepCopy()
+					current.Labels = nil
+					_, updateErr := api.Update(ctx, current, metav1.UpdateOptions{})
+					assert.NoError(t, updateErr)
+					dt.podInformerRemovePod(pod)
+				}
+				var reads int
+				m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).DoAndReturn(
+					func(context.Context, string, string, *string) (*armnetwork.NatGateway, error) {
+						reads++
+						if reads == 2 && mode == "during lookup" {
+							withdraw()
+						}
+						if reads == 1 || reads == 2 && (mode == "during lookup" || mode == "cleanup retry") {
+							return nil, &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable}
+						}
+						nat := byoNATGateway(raw)
+						switch mode {
+						case "gone":
+							return nil, notFoundError()
+						case "detached":
+						case "foreign":
+							nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To("another-gateway")}
+						default:
+							nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(dt.config.ServiceGatewayResourceID())}
+						}
+						return nat, nil
+					}).AnyTimes()
+				recovered, err := dt.recoverUnregisteredBYOLinks(ctx, list)
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Empty(t, recovered)
+				assert.Empty(t, dt.byoNATGatewayID(service))
+				dt.reconcileServices(dt.GetSyncOperations(), nil)
+				u := NewServiceUpdater(ctx, dt, dt.OnServiceCreationComplete, dt.serviceUpdaterTrigger)
+				dt.serviceUpdater = u
+				defer u.Stop()
+				dispatch := func() {
+					dt.CheckPendingServiceDeletions()
+					u.processBatch()
+					u.wg.Wait()
+				}
+				if mode == "during lookup" {
+					dispatch()
+				} else {
+					withdraw()
+				}
+				if !assert.True(t, dt.IsServiceTracked(service), "the unresolved startup link still needs cleanup") {
+					return
+				}
+				if !assert.True(t, dt.HasPendingPodDeletion("ns", "p", "old")) {
+					return
+				}
+				if mode == "cleanup retry" {
+					dispatch()
+					assert.True(t, dt.HasPendingPodDeletion("ns", "p", "old"))
+					assert.Empty(t, dt.byoNATGatewayID(service))
+					time.Sleep(time.Minute)
+				}
+				if mode == "linked" || mode == "during lookup" || mode == "cleanup retry" {
+					m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil)
+					m.nat.EXPECT().CreateOrUpdate(gomock.Any(), byoNATGatewayRG, raw, gomock.Any()).DoAndReturn(
+						func(_ context.Context, _, _ string, updated armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+							got, getErr := api.Get(ctx, pod.Name, metav1.GetOptions{})
+							assert.NoError(t, getErr)
+							assert.True(t, hasPodFinalizer(got))
+							want := byoNATGateway(raw)
+							want.Properties.ServiceGateway = azcore.NullValue[*armnetwork.SubResource]()
+							assert.Equal(t, *want, updated)
+							return &updated, nil
+						})
+					m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil)
+					m.expectNoManagedOutboundResources(service, 1)
+				}
+				dispatch()
+				dt.CheckPendingPodDeletions(ctx)
+				assert.GreaterOrEqual(t, reads, 2)
+				assert.False(t, dt.IsServiceTracked(service))
+				assert.Empty(t, dt.pendingPodDeletions)
+				assert.Empty(t, dt.pendingServiceDeletions)
+				assert.Empty(t, dt.byoNATGatewayID(service))
+				assert.Empty(t, u.retryTimers)
+				got, err := api.Get(ctx, pod.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.Equal(t, []string{"example.com/keep"}, got.Finalizers)
+			})
+		})
+	}
+}
+
+func TestUnregisteredBYOLinkSurvivesStartupWithdrawal(t *testing.T) {
+	const raw, service = "payments", "payments-natgw"
+	for _, mode := range []string{"deleting", "unlabelled", "gone", "foreign", "active"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			listed := unlabelledFinalizerPod(ptr.To(raw), "old", "10.244.0.7")
+			listed.Spec.NodeName = "node"
+			listed.Annotations = map[string]string{consts.PodAnnotationServiceEgressGatewayResourceGroup: byoNATGatewayRG}
+			kube := fake.NewSimpleClientset(listed)
+			k8s := newK8sStateForSeeders()
+			pods, err := processK8sEgresses(ctx, kube, &k8s)
+			assert.NoError(t, err)
+			m := newOutboundMocks(gomock.NewController(t))
+			dt, err := New(logr.Discard(), k8s, emptyNRPState(), testConfig(), m.factory, m.factory, &nsgTestCloud{}, kube)
+			if !assert.NoError(t, err) {
+				return
+			}
+			nat := byoNATGateway(raw)
+			nat.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(dt.config.ServiceGatewayResourceID())}
+			if mode == "foreign" {
+				nat.Properties.ServiceGateway.ID = ptr.To("different-gateway")
+			}
+			m.nat.EXPECT().Get(gomock.Any(), byoNATGatewayRG, raw, nil).Return(nat, nil).AnyTimes()
+			deletions, err := dt.recoverUnregisteredBYOLinks(ctx, pods)
+			assert.NoError(t, err)
+			assert.Empty(t, deletions, "an active startup claim does not request deletion")
+			dt.reconcileServices(dt.GetSyncOperations(), nil)
+			if mode == "active" {
+				assert.Equal(t, StateNotStarted, dt.pendingServiceOps[service].State)
+				assert.Empty(t, dt.pendingServiceDeletions)
+				return
+			}
+			api := kube.CoreV1().Pods("ns")
+			current := listed.DeepCopy()
+			switch mode {
+			case "unlabelled":
+				current.Labels = nil
+				_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+			case "gone":
+				err = api.Delete(ctx, current.Name, metav1.DeleteOptions{})
+			default:
+				current.DeletionTimestamp = ptr.To(metav1.Now())
+				_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+			}
+			assert.NoError(t, err)
+			updater := newTestServiceUpdater(dt)
+			updater.onComplete = dt.OnServiceCreationComplete
+			updater.processBatch()
+			updater.wg.Wait()
+			if mode == "foreign" {
+				assert.Empty(t, dt.byoNATGatewayID(service))
+				return
+			}
+			if !assert.Equal(t, byoNATGatewayARMID(raw), dt.byoNATGatewayID(service)) {
+				return
+			}
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil)
+			m.nat.EXPECT().CreateOrUpdate(gomock.Any(), byoNATGatewayRG, raw, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _, _ string, updated armnetwork.NatGateway) (*armnetwork.NatGateway, error) {
+					assert.Empty(t, natGatewayServiceGatewayID(&updated))
+					if mode != "gone" {
+						got, err := api.Get(ctx, "p", metav1.GetOptions{})
+						assert.NoError(t, err)
+						assert.True(t, hasPodFinalizer(got))
+					}
+					return &updated, nil
+				})
+			m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil)
+			m.expectNoManagedOutboundResources(service, 1)
+			dt.CheckPendingPodDeletions(ctx)
+			dt.CheckPendingServiceDeletions()
+			updater.processBatch()
+			updater.wg.Wait()
+			assert.False(t, dt.IsServiceTracked(service))
+			assert.Empty(t, dt.byoNATGatewayID(service))
+			assert.Empty(t, dt.pendingPodDeletions)
+			if mode != "gone" {
+				got, err := api.Get(ctx, "p", metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.Equal(t, []string{"example.com/keep"}, got.Finalizers)
+			}
 		})
 	}
 }

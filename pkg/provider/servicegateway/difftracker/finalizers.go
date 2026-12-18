@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -50,6 +51,8 @@ var finalizerRetryBackoff = wait.Backoff{
 	Steps:    5,                      // Max retries
 	Cap:      5 * time.Second,        // Max delay
 }
+
+var errReplacementUnconfirmed = errors.New("could not confirm replacement Pod")
 
 // ================================================================================================
 // FINALIZER CONSTANTS
@@ -84,9 +87,15 @@ type PendingPodDeletion struct {
 	RecoveredAtStartup  bool     // Finalizer was found stuck at startup; removing it closes the recovery gap
 	Timestamp           string
 	ResolutionPending   bool
+	collisionSlots      []egressAddress
 	LocationSyncPending bool // Applies to ServiceName unless ServiceCleanup is present.
 	ResolutionAddresses []string
 	ResolutionServices  []string
+	// Only an unverified ADD can preserve a gateway, not prior identities waiting for cleanup.
+	pendingRegistration string
+	registrationStart   []egressHold
+	// ServiceName is empty when the UID owes cleanup to multiple identities.
+	startupBYO *startupBYOClaim
 	// No identity/address was recoverable; verify unbacked outbound mappings without guessing ownership.
 	VerifyUnknownEgressDrain   bool
 	UnknownLocationSyncPending bool
@@ -107,6 +116,7 @@ type podCleanupState struct {
 type podFinalizerGuard struct {
 	token chan struct{}
 	users int
+	holds []egressHold
 }
 
 // An empty UID retains the legacy namespace/name-only lookup.
@@ -155,6 +165,10 @@ func (pending *PendingPodDeletion) withoutUID(uid string) *PendingPodDeletion {
 
 // Never acquire a Pod guard while holding dt.mu. API calls hold only the Pod guard.
 func (dt *DiffTracker) lockPodFinalizer(ctx context.Context, key string) (func(), error) {
+	return dt.lockPodForRegistration(ctx, key, nil)
+}
+
+func (dt *DiffTracker) lockPodForRegistration(ctx context.Context, key string, pod *v1.Pod) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -162,6 +176,12 @@ func (dt *DiffTracker) lockPodFinalizer(ctx context.Context, key string) (func()
 		return func() {}, nil
 	}
 	dt.mu.Lock()
+	guard, waiting := dt.beginPodRegistrationLocked(key, pod)
+	dt.mu.Unlock()
+	return dt.waitForPodGuard(ctx, key, guard, waiting)
+}
+
+func (dt *DiffTracker) beginPodRegistrationLocked(key string, pod *v1.Pod) (*podFinalizerGuard, []egressHold) {
 	if dt.podFinalizerGuards == nil {
 		dt.podFinalizerGuards = make(map[string]*podFinalizerGuard)
 	}
@@ -171,11 +191,33 @@ func (dt *DiffTracker) lockPodFinalizer(ctx context.Context, key string) (func()
 		guard.token <- struct{}{}
 		dt.podFinalizerGuards[key] = guard
 	}
+	// A contender must hold the address before waiting, not just before its first GET.
+	var waiting []egressHold
+	if pod != nil && dt.podWantsEgressLocked(pod) {
+		if _, err := netip.ParseAddr(pod.Status.HostIP); err == nil {
+			previous := make(map[egressAddress]egressObservation)
+			dt.observeRegistrationLocked(pod, PodEgressAddresses(pod), previous)
+			waiting = dt.holdEgressSlotsLocked(podEgressGatewayName(pod), previous)
+		}
+	}
 	guard.users++
-	dt.mu.Unlock()
+	return guard, waiting
+}
 
-	dropReference := func() {
+func (dt *DiffTracker) waitForPodGuard(ctx context.Context, key string, guard *podFinalizerGuard, waiting []egressHold) (func(), error) {
+	dropReference := func(release bool, waiting []egressHold) {
 		dt.mu.Lock()
+		if release {
+			waiting = guard.holds
+			guard.holds = nil
+			guard.token <- struct{}{}
+		}
+		if len(waiting) != 0 {
+			service := waiting[0].service
+			dt.releaseEgressHoldsLocked(waiting)
+			dt.resumePendingDeletionLocked(service)
+			dt.releaseUnclaimedBYOLinkLocked(service)
+		}
 		guard.users--
 		if guard.users == 0 {
 			delete(dt.podFinalizerGuards, key)
@@ -184,13 +226,15 @@ func (dt *DiffTracker) lockPodFinalizer(ctx context.Context, key string) (func()
 	}
 	select {
 	case <-ctx.Done():
-		dropReference()
+		dropReference(false, waiting)
 		return nil, ctx.Err()
 	case <-guard.token:
-		return func() {
-			guard.token <- struct{}{}
-			dropReference()
-		}, nil
+		if len(waiting) != 0 {
+			dt.mu.Lock()
+			guard.holds = waiting
+			dt.mu.Unlock()
+		}
+		return func() { dropReference(true, nil) }, nil
 	}
 }
 
@@ -217,6 +261,18 @@ func (pending *PendingPodDeletion) waitsForService(serviceName string) bool {
 	}
 	for _, other := range pending.OtherUIDs {
 		if cleanup, ok := other.cleanupFor(serviceName); ok && cleanup.WaitForServiceDeletion {
+			return true
+		}
+	}
+	return false
+}
+
+func (pending *PendingPodDeletion) needsResolution() bool {
+	if pending.ResolutionPending {
+		return true
+	}
+	for _, other := range pending.OtherUIDs {
+		if other.ResolutionPending {
 			return true
 		}
 	}
@@ -273,6 +329,9 @@ func (dt *DiffTracker) mergePodDeletionLocked(key string, incoming *PendingPodDe
 	updated.OtherUIDs = nil
 	updated.RecoveredAtStartup = prior.RecoveredAtStartup || incoming.RecoveredAtStartup
 	updated.ResolutionPending = prior.ResolutionPending || incoming.ResolutionPending
+	if incoming.ResolutionPending {
+		updated.collisionSlots = nil
+	}
 	updated.UnknownLocationSyncPending = prior.UnknownLocationSyncPending || incoming.UnknownLocationSyncPending
 	updated.VerifyUnknownEgressDrain = prior.VerifyUnknownEgressDrain || incoming.VerifyUnknownEgressDrain
 	updated.ResolutionAddresses = slices.Clone(prior.ResolutionAddresses)
@@ -340,6 +399,7 @@ func (dt *DiffTracker) cancelPodCleanupLocked(key, uid, serviceName string) bool
 		updated.LocationSyncPending = false
 	}
 	if !updated.ResolutionPending && !updated.UnknownLocationSyncPending && !updated.VerifyUnknownEgressDrain && len(updated.ServiceCleanup) == 0 {
+		dt.releaseEgressHoldsLocked(pending.registrationStart)
 		if remaining := group.withoutUID(pending.UID); remaining != nil {
 			dt.pendingPodDeletions[key] = remaining
 		} else {
@@ -669,11 +729,11 @@ func (dt *DiffTracker) AddPodFinalizer(ctx context.Context, pod *v1.Pod) error {
 		return err
 	}
 	defer unlock()
-	_, err = dt.addPodFinalizerGuarded(ctx, pod)
+	_, err = dt.addPodFinalizerGuarded(ctx, pod, nil)
 	return err
 }
 
-func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod) (*v1.Pod, error) {
+func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod, observe func(*v1.Pod)) (*v1.Pod, error) {
 	namespace := pod.Namespace
 	name := pod.Name
 	intendedUID := string(pod.UID)
@@ -688,6 +748,7 @@ func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod) 
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				// Pod deleted: nothing to finalize, and the caller must not register it.
+				latest = nil
 				goneOrReplaced = true
 				return true, nil
 			}
@@ -696,6 +757,7 @@ func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod) 
 			return false, nil // Retry
 		}
 
+		latest = currentPod
 		// The named pod is now a different instance (the original target was deleted and a same-name
 		// pod recreated). Do NOT add this finalizer to the replacement: removePodFinalizer is
 		// UID-guarded and would refuse to strip it, stranding the replacement in Terminating. Signal
@@ -721,7 +783,9 @@ func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod) 
 			return true, nil
 		}
 
-		latest = currentPod
+		if observe != nil {
+			observe(currentPod)
+		}
 		// Check if already has finalizer (may have been added by a concurrent operation)
 		if hasPodFinalizer(currentPod) {
 			return true, nil
@@ -739,6 +803,14 @@ func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod) 
 			return false, nil // Retry
 		}
 		latest = protected
+		if protected.UID != currentPod.UID || podEgressGatewayName(protected) != intendedEgress ||
+			protected.DeletionTimestamp != nil || protected.Status.Phase != v1.PodRunning && protected.Status.Phase != v1.PodPending {
+			goneOrReplaced = true
+			return true, nil
+		}
+		if observe != nil {
+			observe(protected)
+		}
 
 		return true, nil // Success
 	})
@@ -747,7 +819,7 @@ func (dt *DiffTracker) addPodFinalizerGuarded(ctx context.Context, pod *v1.Pod) 
 		return latest, fmt.Errorf("failed to add pod finalizer after retries: %w (last error: %w)", retryErr, lastErr)
 	}
 	if goneOrReplaced {
-		return nil, ErrPodGoneOrReplaced
+		return latest, ErrPodGoneOrReplaced
 	}
 	return latest, nil
 }
@@ -946,6 +1018,13 @@ func (dt *DiffTracker) outboundAddressOwnedByDifferentUIDLocked(serviceName, loc
 	if uid == "" {
 		return false
 	}
+	if shared := dt.K8sResources.sharedEgress[egressAddress{location, address}]; shared != nil {
+		for owner, name := range shared.owners {
+			if name == serviceName && owner.uid != uid {
+				return true
+			}
+		}
+	}
 	pod := dt.K8sResources.Nodes[location].Pods[address]
 	if pod.OutboundPodUID != "" && pod.OutboundPodUID != uid &&
 		pod.PublicOutboundIdentity != "" && strings.EqualFold(pod.PublicOutboundIdentity, serviceName) {
@@ -984,6 +1063,12 @@ func (dt *DiffTracker) unlabelledPodReleasePlansLocked(pod *v1.Pod, prior *Pendi
 	}
 
 	plansByService := make(map[string]map[string][]string)
+	for slot, shared := range dt.K8sResources.sharedEgress {
+		if service := shared.owners[egressPodOwner{podKey, podUID}]; service != "" && service != completedService {
+			addReleaseAddress(plansByService, service, slot.location, slot.address)
+			podAddresses[slot.address] = struct{}{}
+		}
+	}
 
 	for location, node := range dt.K8sResources.Nodes {
 		for address, statePod := range node.Pods {
@@ -1043,8 +1128,13 @@ func (dt *DiffTracker) releaseUnlabelledPodFinalizer(ctx context.Context, pod *v
 	if pod == nil || !hasPodFinalizer(pod) || podEgressGatewayName(pod) != "" {
 		return false, false
 	}
+	return dt.resolvePodOwnership(ctx, pod, nil, recoveredAtStartup)
+}
+
+// A stale informer or membership observation is a reason to re-read the Pod, not to remove it.
+func (dt *DiffTracker) resolvePodOwnership(ctx context.Context, pod, replacement *v1.Pod, recoveredAtStartup bool) (pending, released bool) {
 	key := pod.Namespace + "/" + pod.Name
-	unlock, err := dt.lockPodFinalizer(ctx, key)
+	unlock, err := dt.lockPodForRegistration(ctx, key, replacement)
 	if err != nil {
 		return false, false
 	}
@@ -1053,6 +1143,7 @@ func (dt *DiffTracker) releaseUnlabelledPodFinalizer(ctx context.Context, pod *v
 	wasRecovering := prior != nil && prior.RecoveredAtStartup
 	dt.queuePodResolutionLocked(pod, recoveredAtStartup)
 	entry := pendingPodToProcess{Key: key, Record: dt.pendingPodDeletions[key]}
+	dt.observePendingPodLocked(&entry, replacement)
 	dt.mu.Unlock()
 	retired, podToRegister, err := dt.processPodFinalizerGuarded(ctx, &entry, "")
 	unlock()
@@ -1065,7 +1156,7 @@ func (dt *DiffTracker) releaseUnlabelledPodFinalizer(ctx context.Context, pod *v
 	dt.mu.Unlock()
 	if err != nil {
 		RecordPodFinalizerRemoveFailed()
-		dt.logger.V(4).Info("Could not resolve or release unlabelled pod finalizer; queued for retry",
+		dt.logger.V(4).Info("Could not resolve pod ownership or release its finalizer; queued for retry",
 			"namespace", pod.Namespace, "pod", pod.Name, "err", err)
 	}
 	if pending {
@@ -1092,6 +1183,7 @@ func (dt *DiffTracker) queuePodResolutionLocked(pod *v1.Pod, recoveredAtStartup 
 	}
 	pending.ResolutionAddresses = addresses
 	pending.ResolutionPending = true
+	pending.collisionSlots = nil
 	pending.RecoveredAtStartup = pending.RecoveredAtStartup || recoveredAtStartup
 	pending.Timestamp = time.Now().Format(time.RFC3339)
 	remember := func(identity string, addresses []string) {
@@ -1123,6 +1215,34 @@ func (dt *DiffTracker) queuePodResolutionLocked(pod *v1.Pod, recoveredAtStartup 
 		pending.UnknownLocationSyncPending = true
 	}
 	dt.pendingPodDeletions[key] = group.withUID(pending)
+}
+
+// A collision rechecks just the disputed slots. Never narrow a whole-Pod resolution.
+func (dt *DiffTracker) holdEgressOwnerLocked(service, key, uid string, slot egressAddress) {
+	pending := dt.pendingPodDeletions[key].forUID(uid)
+	if pending != nil && pending.ResolutionPending {
+		if len(pending.collisionSlots) != 0 && !slices.Contains(pending.collisionSlots, slot) {
+			pending.collisionSlots = append(pending.collisionSlots, slot)
+		}
+		return
+	}
+	if dt.deferEgressOwnerLocked(service, egressPodOwner{key, uid}, slot.address) {
+		dt.pendingPodDeletions[key].forUID(uid).collisionSlots = []egressAddress{slot}
+		dt.triggerLocationsUpdater()
+	}
+}
+
+// A buffered address cannot be published on the strength of a stale owner or a late create.
+func (dt *DiffTracker) deferEgressOwnerLocked(service string, owner egressPodOwner, addresses ...string) bool {
+	namespace, name, _ := strings.Cut(owner.key, "/")
+	if namespace == "" || name == "" || owner.uid == "" {
+		return false
+	}
+	dt.mergePodDeletionLocked(owner.key, &PendingPodDeletion{
+		Namespace: namespace, Name: name, UID: owner.uid, ServiceName: service,
+		ResolutionPending: true, ResolutionServices: []string{service}, Addresses: addresses,
+	})
+	return true
 }
 
 func (dt *DiffTracker) enqueuePodResolution(ctx context.Context, pod *v1.Pod) {
@@ -1177,8 +1297,13 @@ func (dt *DiffTracker) reservedPodFinalizerDecisionLocked(namespace, name, uid s
 	return result
 }
 
+func (dt *DiffTracker) holdsStartupBYOLinkLocked(pending *PendingPodDeletion) bool {
+	claim := pending.startupBYO
+	return claim != nil && dt.startupBYOLinkLocked(claim.service, claim.id) != ""
+}
+
 func (dt *DiffTracker) podCleanupReadyLocked(pending *PendingPodDeletion) bool {
-	if pending.UnknownLocationSyncPending ||
+	if pending.UnknownLocationSyncPending || dt.holdsStartupBYOLinkLocked(pending) ||
 		pending.ServiceCleanup == nil && (pending.LocationSyncPending || pending.IsLastPod) {
 		return false
 	}
@@ -1225,30 +1350,129 @@ func (dt *DiffTracker) podWantsEgressLocked(pod *v1.Pod) bool {
 	identity := podEgressGatewayName(pod)
 	return identity != "" && pod.DeletionTimestamp == nil &&
 		(pod.Status.Phase == v1.PodRunning || pod.Status.Phase == v1.PodPending) &&
-		egressIdentityRegex.MatchString(strings.ToLower(pod.Labels[consts.PodLabelServiceEgressGateway])) &&
+		IsValidEgressIdentity(strings.ToLower(pod.Labels[consts.PodLabelServiceEgressGateway])) &&
 		!dt.isReservedServiceLocked(identity)
+}
+
+// The guarded GET already confirmed this buffer. Do not repeat registration (and its
+// GET) unless the UID, service, addresses, locations or protection changed.
+func (dt *DiffTracker) bufferedRegistrationMatchesLocked(pod *v1.Pod, key string) bool {
+	service := podEgressGatewayName(pod)
+	op := dt.pendingServiceOps[service]
+	if op == nil || op.State != StateNotStarted && op.State != StateCreationInProgress ||
+		len(dt.pendingPods[service]) == 0 || !hasPodFinalizer(pod) || !dt.podWantsEgressLocked(pod) {
+		return false
+	}
+	addresses, hosts := PodEgressAddresses(pod), PodNodeLocationsByFamily(pod)
+	matches := 0
+	for _, pending := range dt.pendingPods[service] {
+		if pending.PodKey != key || pending.PodUID != string(pod.UID) {
+			continue
+		}
+		if location, ok := NodeLocationForAddress(hosts, pending.Address); !ok || location != pending.Location || !slices.Contains(addresses, pending.Address) {
+			return false
+		}
+		matches++
+	}
+	return matches != 0 && matches == len(addresses)
 }
 
 func (dt *DiffTracker) queuePodServiceCleanupLocked(serviceName string) bool {
 	if !dt.isOutboundIdentityLocked(serviceName) || dt.outboundServiceHasLiveOrBufferedPodLocked(serviceName) {
 		return false
 	}
-	op := dt.pendingServiceOps[serviceName]
-	if !dt.NRPResources.NATGateways.Has(serviceName) && !dt.serviceHasLocationsInNRP(serviceName) &&
-		(op == nil || op.State == StateNotStarted) {
+	if dt.pendingServiceOps[serviceName] == nil && !dt.outboundCleanupRequiredLocked(serviceName) {
 		return false
 	}
-	dt.markOutboundServiceForDeletionLocked(serviceName)
+	if !dt.markOutboundServiceForDeletionLocked(serviceName) {
+		return false
+	}
 	dt.triggerLocationsUpdater()
 	return true
 }
 
+func (dt *DiffTracker) observePendingPodLocked(entry *pendingPodToProcess, pod *v1.Pod) {
+	if pod == nil || !dt.podWantsEgressLocked(pod) || !hasEgressLocation(pod) {
+		return
+	}
+	previous := make(map[egressAddress]egressObservation)
+	dt.observeRegistrationLocked(pod, PodEgressAddresses(pod), previous)
+	dt.holdRegistrationLocked(entry, pod, podEgressGatewayName(pod), previous)
+}
+
+func (dt *DiffTracker) holdRegistrationLocked(entry *pendingPodToProcess, pod *v1.Pod, service string, previous map[egressAddress]egressObservation) {
+	// An ACK can replace a record while its guard is held. Retain the newly observed
+	// conflict on the current record without authorizing the stale pass to finish it.
+	if current := dt.pendingPodDeletions[entry.Key]; current != entry.Record {
+		if current == nil || !current.needsResolution() {
+			return
+		}
+		entry = &pendingPodToProcess{Key: entry.Key, Record: current}
+	}
+	uid := string(pod.UID)
+	prior := entry.Record.forUID(uid)
+	if prior != nil && prior.pendingRegistration == service && holdsMatch(prior.registrationStart, service, previous) {
+		return
+	}
+	record := PendingPodDeletion{Namespace: pod.Namespace, Name: pod.Name, UID: uid}
+	if prior != nil {
+		record = *prior
+	}
+	entry.Record = entry.Record.withUID(&record)
+	dt.pendingPodDeletions[entry.Key] = entry.Record
+	dt.setPendingRegistrationLocked(entry.Record.forUID(uid), service, dt.holdEgressSlotsLocked(service, previous))
+}
+
+// Reuse the verified ADD for this UID only. A pending service drain can outlive registration.
+func (dt *DiffTracker) finishPendingRegistrationLocked(key string, pod *v1.Pod) {
+	group := dt.pendingPodDeletions[key]
+	pending := group.forUID(string(pod.UID))
+	if pending == nil || pending.pendingRegistration == "" {
+		return
+	}
+	current := *pending
+	current.OtherUIDs = nil
+	entry := pendingPodToProcess{Key: key, Record: &current}
+	dt.pendingPodDeletions[key] = entry.Record
+	ready, _ := dt.preparePodFinalizerLocked(pod, &entry, "", true)
+	if ready {
+		dt.retirePodDeletionLocked(&entry)
+		if others := group.withoutUID(current.UID); others != nil {
+			dt.pendingPodDeletions[key] = others
+		}
+	} else if len(group.OtherUIDs) != 0 {
+		dt.pendingPodDeletions[key] = group.withUID(entry.Record)
+	}
+	dt.releaseUnclaimedBYOLinkLocked(pending.pendingRegistration)
+	dt.triggerLocationsUpdater()
+}
+
+func (dt *DiffTracker) setPendingRegistrationLocked(record *PendingPodDeletion, service string, holds []egressHold) {
+	prior := record.pendingRegistration
+	record.pendingRegistration = service
+	dt.releaseEgressHoldsLocked(record.registrationStart)
+	record.registrationStart = holds
+	if prior != service {
+		dt.resumePendingDeletionLocked(prior)
+		dt.releaseUnclaimedBYOLinkLocked(prior)
+	}
+}
+
+// The last-pod finalizer may already be waiting solely on the held deletion.
+func (dt *DiffTracker) resumePendingDeletionLocked(service string) {
+	if service != "" && dt.pendingServiceDeletions[service] != nil {
+		dt.triggerLocationsUpdater()
+	}
+}
+
 func (dt *DiffTracker) drainDepartedPodLocked(entry *pendingPodToProcess, completedService string) {
 	prior := *entry.Record
+	dt.releaseEgressHoldsLocked(prior.registrationStart)
+	dt.resumePendingDeletionLocked(prior.pendingRegistration)
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: prior.Namespace, Name: prior.Name, UID: types.UID(prior.UID),
 	}}
-	for _, plan := range dt.podRegistrationDrainsLocked(pod, "", nil) {
+	for _, plan := range dt.podClaimDrainsLocked(pod, "", nil, nil) {
 		dt.deletePodLocked(plan.serviceName, plan.location, plan.addresses, prior.Namespace, prior.Name, prior.UID, false, true)
 	}
 	if prior.ResolutionPending {
@@ -1277,14 +1501,13 @@ func (dt *DiffTracker) drainDepartedPodLocked(entry *pendingPodToProcess, comple
 	entry.Record = dt.pendingPodDeletions[entry.Key]
 }
 
-func (dt *DiffTracker) preparePodFinalizerLocked(pod *v1.Pod, entry *pendingPodToProcess, completedService string) (ready, live bool) {
+func (dt *DiffTracker) preparePodFinalizerLocked(pod *v1.Pod, entry *pendingPodToProcess, completedService string, registered bool) (ready, live bool) {
 	if dt.pendingPodDeletions[entry.Key] != entry.Record {
 		return false, false
 	}
 	live = dt.podWantsEgressLocked(pod)
 	currentService := podEgressGatewayName(pod)
-	currentAddresses := PodEgressAddresses(pod)
-	preserveCurrentService := live && pod.Status.HostIP != "" && len(currentAddresses) > 0
+	preserveCurrentService := live && hasEgressLocation(pod)
 	// Workers cannot inspect any intermediate per-identity record while this lock is held.
 	plans := dt.unlabelledPodReleasePlansLocked(pod, entry.Record, completedService)
 	for _, plan := range plans {
@@ -1321,9 +1544,16 @@ func (dt *DiffTracker) preparePodFinalizerLocked(pod *v1.Pod, entry *pendingPodT
 		}
 		current = *resolved
 	}
-	current.ResolutionPending = false
-	current.ResolutionAddresses = nil
-	current.ResolutionServices = nil
+	if !preserveCurrentService || registered {
+		dt.resumePendingDeletionLocked(current.pendingRegistration)
+		current.ResolutionPending = false
+		current.collisionSlots = nil
+		current.pendingRegistration = ""
+		dt.releaseEgressHoldsLocked(current.registrationStart)
+		current.registrationStart = nil
+		current.ResolutionAddresses = nil
+		current.ResolutionServices = nil
+	}
 	entry.Record = &current
 	if completedService != "" {
 		if _, exists := current.cleanupFor(completedService); exists {
@@ -1338,11 +1568,13 @@ func (dt *DiffTracker) retirePodDeletionLocked(entry *pendingPodToProcess) bool 
 	if dt.pendingPodDeletions[entry.Key] != entry.Record {
 		return false
 	}
+	dt.releaseEgressHoldsLocked(entry.Record.registrationStart)
 	delete(dt.pendingPodDeletions, entry.Key)
 	if entry.Record.RecoveredAtStartup {
 		recordFinalizerRecovered()
 	}
 	for _, other := range entry.Record.OtherUIDs {
+		dt.releaseEgressHoldsLocked(other.registrationStart)
 		if other.RecoveredAtStartup {
 			recordFinalizerRecovered()
 		}
@@ -1369,11 +1601,24 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 
 	dt.mu.Lock()
 	if dt.pendingPodDeletions[entry.Key] != entry.Record {
+		dt.observePendingPodLocked(entry, pod)
 		dt.mu.Unlock()
 		return false, nil, nil
 	}
 	group := entry.Record
+	if len(dt.pendingBYOLinks) != 0 {
+		// Resolution can retire several UIDs or transfer the registration to another service.
+		defer func(before *PendingPodDeletion) {
+			dt.mu.Lock()
+			defer dt.mu.Unlock()
+			dt.releaseUnclaimedBYOLinkLocked(before.pendingRegistration)
+			for _, other := range before.OtherUIDs {
+				dt.releaseUnclaimedBYOLinkLocked(other.pendingRegistration)
+			}
+		}(group)
+	}
 	var current *PendingPodDeletion
+	registeredCurrent := false
 	if pod != nil {
 		current = group.forUID(string(pod.UID))
 		if current != nil && current.UID != "" && current.UID != string(pod.UID) {
@@ -1381,6 +1626,32 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 		}
 		if current == nil && group.UID == "" {
 			current = group
+		}
+		// A resolution record alone is not membership. Confirm the replacement
+		// before a departing UID can trigger last-member cleanup.
+		replacing := (current == nil || len(group.OtherUIDs) != 0) && group.needsResolution()
+		if replacing || current != nil && dt.relabelsSharedEgressLocked(pod, entry.Key) {
+			if dt.podWantsEgressLocked(pod) && hasEgressLocation(pod) {
+				dt.mu.Unlock()
+				registered := dt.registerEgressPodGuarded(ctx, pod, entry, false)
+				if registered == nil && completedService != "" && ctx.Err() == nil {
+					return false, nil, errReplacementUnconfirmed
+				}
+				dt.mu.Lock()
+				if registered == nil || entry.Record == nil || dt.pendingPodDeletions[entry.Key] != entry.Record {
+					dt.mu.Unlock()
+					return false, nil, ctx.Err()
+				}
+				pod = registered
+				registeredCurrent = true
+				group = entry.Record
+				current = group.forUID(string(pod.UID))
+			} else if current == nil && len(dt.podClaimDrainsLocked(pod, "", nil, nil)) != 0 {
+				// A worker may have registered this UID before the informer saw its withdrawal.
+				dt.queuePodResolutionLocked(pod, false)
+				group = dt.pendingPodDeletions[entry.Key]
+				current = group.forUID(string(pod.UID))
+			}
 		}
 	}
 	recoveredDeparted := 0
@@ -1413,20 +1684,46 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 	for range recoveredDeparted {
 		recordFinalizerRecovered()
 	}
+	if !registeredCurrent && current.ResolutionPending && current.pendingRegistration == "" {
+		registeredCurrent = dt.bufferedRegistrationMatchesLocked(pod, entry.Key)
+	}
 	selected := *current
 	selected.UID, selected.OtherUIDs = string(pod.UID), nil
+	// Check the current declaration, including for Pods already terminating on the startup LIST.
+	selected.startupBYO = nil
+	if name := podEgressGatewayName(pod); name != "" && name != completedService &&
+		!dt.podWantsEgressLocked(pod) && hasPodFinalizer(pod) && !selected.waitsForService(name) &&
+		dt.K8sResources.Egresses.Has(name) && !dt.NRPResources.NATGateways.Has(name) {
+		if id := dt.startupBYOLinkLocked(name, dt.declaredBYOLink(pod, name)); id != "" {
+			selected.startupBYO = &startupBYOClaim{service: name, id: id}
+		}
+	}
 	entry.Record = &selected
 	dt.pendingPodDeletions[entry.Key] = entry.Record
 	completedCleanup, _ := entry.Record.cleanupFor(completedService)
 	if !completedCleanup.WaitForServiceDeletion {
 		completedService = ""
 	}
-	ready, live := dt.preparePodFinalizerLocked(pod, entry, completedService)
-	if live {
+	ready, live := dt.preparePodFinalizerLocked(pod, entry, completedService, registeredCurrent)
+	claim := entry.Record.startupBYO
+	if live && !registeredCurrent {
 		podToRegister = pod
 	}
 	dt.mu.Unlock()
 
+	if claim != nil && dt.hasProtectedBYOPeer(ctx, claim, entry.Record.UID) {
+		dt.mu.Lock()
+		if dt.pendingPodDeletions[entry.Key] != entry.Record {
+			dt.mu.Unlock()
+			return false, nil, nil
+		}
+		updated := *entry.Record
+		updated.startupBYO = nil
+		entry.Record = &updated
+		dt.pendingPodDeletions[entry.Key] = entry.Record
+		ready = dt.podCleanupReadyLocked(entry.Record)
+		dt.mu.Unlock()
+	}
 	finished := ready
 	if ready && !live && hasPodFinalizer(pod) {
 		err = dt.removePodFinalizerIf(ctx, &v1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -1434,7 +1731,7 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 		}}, func(current *v1.Pod) bool {
 			dt.mu.Lock()
 			defer dt.mu.Unlock()
-			ready, live := dt.preparePodFinalizerLocked(current, entry, completedService)
+			ready, live := dt.preparePodFinalizerLocked(current, entry, completedService, false)
 			finished = ready
 			if live {
 				podToRegister = current
@@ -1442,8 +1739,15 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 			return ready && !live
 		})
 	}
+	resolving := podToRegister != nil && entry.Record.ResolutionPending
 	if podToRegister != nil {
-		dt.podInformerRegisterPodGuarded(ctx, podToRegister)
+		if resolving {
+			if dt.registerEgressPodGuarded(ctx, podToRegister, entry, false) == nil && ctx.Err() == nil {
+				return false, podToRegister, nil
+			}
+		} else {
+			dt.podInformerRegisterPodGuarded(ctx, podToRegister)
+		}
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -1459,6 +1763,10 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 			dt.queuePodResolutionLocked(podToRegister, false)
 		}
 		return false, podToRegister, err
+	}
+	if resolving {
+		finished = dt.podCleanupReadyLocked(entry.Record)
+		dt.triggerLocationsUpdater()
 	}
 	if finished {
 		retired = dt.retirePodDeletionLocked(entry)
@@ -1612,6 +1920,11 @@ func (dt *DiffTracker) serviceHasUnbackedNRPAddressLocked(serviceName string) (s
 // outboundAddressDesiredLocked reports whether an address is still desired by a live or buffered pod
 // for the service. Requires dt.mu.
 func (dt *DiffTracker) outboundAddressDesiredLocked(serviceName, address string) bool {
+	for slot, shared := range dt.K8sResources.sharedEgress {
+		if slot.address == address && shared.hasService(serviceName) {
+			return true
+		}
+	}
 	for _, node := range dt.K8sResources.Nodes {
 		if pod, ok := node.Pods[address]; ok &&
 			pod.PublicOutboundIdentity != "" &&
@@ -1697,6 +2010,10 @@ func (dt *DiffTracker) RemoveLastPodFinalizers(ctx context.Context, serviceName 
 		var lastErr error
 		retryErr := wait.ExponentialBackoffWithContext(ctx, finalizerRetryBackoff, func(ctx context.Context) (bool, error) {
 			lastErr = dt.processPodFinalizer(ctx, entry, serviceName)
+			// Registration already retried its GET. Use the service backoff, not a second retry loop.
+			if errors.Is(lastErr, errReplacementUnconfirmed) {
+				return false, lastErr
+			}
 			return lastErr == nil, nil
 		})
 		if retryErr != nil {

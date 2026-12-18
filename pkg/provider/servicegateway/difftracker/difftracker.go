@@ -143,7 +143,7 @@ func New(logger logr.Logger, k8s K8sState, nrp NRPState, config Config, networkC
 
 	// Seed the outbound ref-counter from egress pods already in the initial state
 	// so a later REMOVE can drive the counter to zero.
-	for _, node := range k8s.Nodes {
+	for location, node := range k8s.Nodes {
 		for address, pod := range node.Pods {
 			changed := false
 			if pod.InboundIdentities != nil {
@@ -153,6 +153,20 @@ func New(logger logr.Logger, k8s K8sState, nrp NRPState, config Config, networkC
 						changed = true
 					}
 				}
+			}
+			slot := egressAddress{location, address}
+			if shared := k8s.sharedEgress[slot]; shared != nil {
+				for owner, identity := range shared.owners {
+					if diffTracker.isReservedServiceLocked(identity) {
+						delete(shared.owners, owner)
+					}
+				}
+				shared.selectServing(nrp.Locations[location].Addresses[address].Services)
+				diffTracker.selectSharedOwnerLocked(&pod, shared, slot)
+				if len(shared.owners) < 2 {
+					delete(k8s.sharedEgress, slot)
+				}
+				changed = true
 			}
 			if pod.PublicOutboundIdentity != "" && diffTracker.isReservedServiceLocked(pod.PublicOutboundIdentity) {
 				pod.PublicOutboundIdentity, pod.OutboundPodKey, pod.OutboundPodUID = "", "", ""

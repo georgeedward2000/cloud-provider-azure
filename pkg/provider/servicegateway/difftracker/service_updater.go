@@ -164,8 +164,13 @@ func (s *ServiceUpdater) scheduleRetry(serviceName string, delay time.Duration) 
 	if existing, ok := s.retryTimers[serviceName]; ok {
 		existing.Stop()
 	}
-	s.retryTimers[serviceName] = time.AfterFunc(delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		s.mu.Lock()
+		if s.retryTimers[serviceName] != timer {
+			s.mu.Unlock()
+			return
+		}
 		delete(s.retryTimers, serviceName)
 		s.mu.Unlock()
 		if s.ctx != nil && s.ctx.Err() != nil {
@@ -173,6 +178,16 @@ func (s *ServiceUpdater) scheduleRetry(serviceName string, delay time.Duration) 
 		}
 		s.diffTracker.triggerServiceUpdater()
 	})
+	s.retryTimers[serviceName] = timer
+}
+
+func (s *ServiceUpdater) cancelRetry(serviceName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if timer := s.retryTimers[serviceName]; timer != nil {
+		timer.Stop()
+		delete(s.retryTimers, serviceName)
+	}
 }
 
 // requeueIfMoreWork is fired from a per-service goroutine's defer chain AFTER
@@ -640,6 +655,13 @@ func (s *ServiceUpdater) updateInboundService(serviceName string, config *Inboun
 	s.logger.V(2).Info("Updated inbound service", "serviceUID", serviceName, "correlationID", correlationID)
 }
 
+type egressLookupError struct {
+	error
+	provisionalLink string
+}
+
+func (e egressLookupError) Unwrap() error { return e.error }
+
 func (s *ServiceUpdater) createOutboundService(serviceName string, config *OutboundConfig, correlationID string, triggeringPodNS string, triggeringPodName string) {
 	s.logger.V(5).Info("Started creating outbound service", "serviceUID", serviceName, "correlationID", correlationID, "pod", triggeringPodNS+"/"+triggeringPodName)
 
@@ -649,7 +671,7 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 	byoNATGateway, memberPod, err := s.resolveBYONATGateway(ctx, serviceName, triggeringPodNS, triggeringPodName)
 	if err != nil {
 		s.logger.V(4).Info("Could not resolve NAT Gateway for outbound service", "serviceUID", serviceName, "correlationID", correlationID, "err", err)
-		s.onComplete(serviceName, false, err)
+		s.onComplete(serviceName, false, egressLookupError{error: err})
 		return
 	}
 	var servicesDTO ServicesDataDTO
@@ -660,7 +682,7 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 		serviceGatewayID := dt.config.ServiceGatewayResourceID()
 		parsed, err := arm.ParseResourceID(natGatewayID)
 		if err != nil {
-			s.onComplete(serviceName, false, fmt.Errorf("parsing NAT Gateway ID %q: %w", natGatewayID, err))
+			s.onComplete(serviceName, false, egressLookupError{error: fmt.Errorf("parsing NAT Gateway ID %q: %w", natGatewayID, err)})
 			return
 		}
 		freshRecord := dt.setBYONATGatewayID(serviceName, natGatewayID)
@@ -671,38 +693,51 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 				dt.setBYONATGatewayID(serviceName, "")
 			}
 		}()
+		failLookup := func(err error) {
+			failure := egressLookupError{error: err}
+			if !retainRecord {
+				failure.provisionalLink = natGatewayID
+			}
+			s.onComplete(serviceName, false, failure)
+		}
 
-		reject := func(problem string) {
+		rejection := func(problem string) error {
 			if byoNATGateway.Properties != nil && !linkedHere {
 				// Missing properties cannot prove an existing link is gone.
 				dt.setBYONATGatewayID(serviceName, "")
 			}
 			dt.recordEgressEvent(memberPod, v1.EventTypeWarning, egressNATGatewayRejectedReason,
 				fmt.Sprintf("Egress identity %q cannot use NAT Gateway %q: %s.", serviceName, natGatewayID, problem))
-			s.onComplete(serviceName, false, egressRejectedError{fmt.Errorf("BYO NAT Gateway %q: %s", natGatewayID, problem)})
+			return egressRejectedError{fmt.Errorf("BYO NAT Gateway %q: %s", natGatewayID, problem)}
 		}
 
 		if problem := validateBYONATGateway(byoNATGateway, serviceGatewayID); problem != "" {
-			reject(problem)
+			failLookup(rejection(problem))
 			return
 		}
 		user, err := dt.otherServiceUsing(ctx, serviceName, natGatewayID)
 		if err != nil {
-			s.onComplete(serviceName, false, err)
+			failLookup(err)
 			return
 		}
 		if user != "" {
-			reject(fmt.Sprintf("it is already used by Service Gateway service %q", user))
+			failLookup(rejection(fmt.Sprintf("it is already used by Service Gateway service %q", user)))
 			return
 		}
 		// Recorded IDs include ambiguous writes, so every attempt must reassert the link.
 		linkCtx, err := withNATGatewayETag(ctx, parsed.Name, byoNATGateway.Etag)
 		if err != nil {
-			s.onComplete(serviceName, false, err)
+			failLookup(err)
 			return
 		}
 		if err := s.cleanupManagedOutboundResources(ctx, serviceName, correlationID); err != nil {
-			s.onComplete(serviceName, false, fmt.Errorf("cleaning managed resources before BYO selection: %w", err))
+			var lookup egressLookupError
+			failure := fmt.Errorf("cleaning managed resources before BYO selection: %w", err)
+			if errors.As(err, &lookup) {
+				failLookup(failure)
+			} else {
+				s.onComplete(serviceName, false, failure)
+			}
 			return
 		}
 
@@ -721,7 +756,7 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 				if respErr.StatusCode == http.StatusForbidden {
 					problem = "access denied when linking it to the Service Gateway; grant the cluster identity write access to the NAT Gateway"
 				}
-				reject(problem)
+				s.onComplete(serviceName, false, rejection(problem))
 				return
 			}
 			s.onComplete(serviceName, false, fmt.Errorf("failed to link NAT Gateway: %w", err))
@@ -742,7 +777,12 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 					s.diffTracker.recordEgressEvent(memberPod, v1.EventTypeWarning, egressNATGatewayRejectedReason,
 						fmt.Sprintf("Egress identity %q cannot be used: %v.", serviceName, err))
 				}
-				s.onComplete(serviceName, false, fmt.Errorf("failed to create Public IP: %w", err))
+				failure := fmt.Errorf("failed to create Public IP: %w", err)
+				var lookup publicIPLookupError
+				if i == 0 && errors.As(err, &lookup) {
+					failure = egressLookupError{error: failure}
+				}
+				s.onComplete(serviceName, false, failure)
 				return
 			}
 			s.logger.V(5).Info("Created Public IP for outbound service", "serviceUID", serviceName, "publicIP", derefString(pipResource.Name))
@@ -919,7 +959,12 @@ func (s *ServiceUpdater) deleteOutboundService(serviceName string, correlationID
 	ctx, cancel := context.WithTimeout(s.ctx, getNRPOperationTimeout())
 	defer cancel()
 
-	natGatewayID := s.diffTracker.byoNATGatewayID(serviceName)
+	dt := s.diffTracker
+	natGatewayID, err := dt.recoverPendingBYOLink(ctx, serviceName, true)
+	if err != nil {
+		s.finishOutboundDeletion(ctx, serviceName, correlationID, err)
+		return
+	}
 	var canManage bool
 	if natGatewayID != "" {
 		if parsed, err := arm.ParseResourceID(natGatewayID); err == nil {
@@ -935,11 +980,14 @@ func (s *ServiceUpdater) deleteOutboundService(serviceName string, correlationID
 			}
 		}
 	} else {
-		if s.diffTracker.isReservedOutboundService(serviceName) {
+		dt.mu.Lock()
+		op := dt.pendingServiceOps[serviceName]
+		finalizersOnly := op != nil && op.outboundProgress == outboundFinalizersOnly
+		dt.mu.Unlock()
+		if finalizersOnly || dt.isReservedOutboundService(serviceName) {
 			s.finishOutboundDeletion(ctx, serviceName, correlationID, nil)
 			return
 		}
-		var err error
 		_, canManage, err = s.diffTracker.unlinkNatGateway(ctx, s.diffTracker.config.ServiceGatewayResourceName, serviceName, s.diffTracker.config.ResourceGroup, serviceName)
 		if err != nil && !canManage {
 			s.finishOutboundDeletion(ctx, serviceName, correlationID, err)
@@ -1023,23 +1071,25 @@ func (s *ServiceUpdater) deleteManagedOutboundResources(ctx context.Context, ser
 		s.logger.V(5).Info("Deleted NAT Gateway for outbound service", "serviceUID", serviceName)
 	}
 
-	if err := s.deleteOwnedOutboundPublicIPs(ctx, serviceName, correlationID); err != nil {
+	if _, err := s.deleteOwnedOutboundPublicIPs(ctx, serviceName, correlationID); err != nil {
 		lastErr = err
 	}
 	return lastErr
 }
 
-func (s *ServiceUpdater) deleteOwnedOutboundPublicIPs(ctx context.Context, serviceName, correlationID string) error {
-	var lastErr error
+func (s *ServiceUpdater) deleteOwnedOutboundPublicIPs(ctx context.Context, serviceName, correlationID string) (owned bool, lastErr error) {
 	// Also clean up owned PIPs left by a failed managed creation.
 	for _, pipName := range OutboundPublicIPNames(serviceName) {
 		if deleted, err := s.diffTracker.deleteOwnedPublicIP(ctx, pipName); err != nil {
+			var lookup publicIPLookupError
+			owned = owned || !errors.As(err, &lookup)
 			httpStatus, errCode := extractAzureErrorInfo(err)
 			s.logger.V(4).Info("Could not delete Public IP for outbound service", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
 			lastErr = fmt.Errorf("failed to delete Public IP: %w", err)
 		} else if deleted {
+			owned = true
 			s.logger.V(5).Info("Deleted Public IP for outbound service", "serviceUID", serviceName, "publicIP", pipName)
 		}
 	}
-	return lastErr
+	return owned, lastErr
 }

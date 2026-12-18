@@ -345,11 +345,30 @@ type K8sState struct {
 	Services *utilsets.IgnoreCaseSet
 	Egresses *utilsets.IgnoreCaseSet
 	Nodes    map[string]Node
+	// Only addresses claimed by more than one Pod need separate membership and publication.
+	sharedEgress map[egressAddress]*sharedEgressAddress
+}
+
+type egressAddress struct{ location, address string }
+
+type sharedEgressAddress struct {
+	owners  map[egressPodOwner]string
+	serving string // Acknowledged before the conflict, never inferred from a late write.
 }
 
 // ================================================================================================
 // ENGINE STATE TRACKING TYPES
 // ================================================================================================
+
+// A retry does not imply a write. Unknown retry history still requires cleanup.
+type outboundCreateProgress uint8
+
+const (
+	outboundUnobserved outboundCreateProgress = iota
+	outboundLookupOnly
+	outboundCleanupRequired
+	outboundFinalizersOnly // A deletion worker confirmed no startup link or other resources.
+)
 
 // ServiceOperationState tracks the lifecycle state of a service being created or deleted
 type ServiceOperationState struct {
@@ -393,6 +412,8 @@ type ServiceOperationState struct {
 	// CreationRejected marks rejected egress configuration or confirmed member absence.
 	// Backoff in StateNotStarted does not block initial sync; a dispatched retry still does.
 	CreationRejected bool
+	// Observed managed resources and possible writes survive retry-budget resets.
+	outboundProgress outboundCreateProgress
 
 	// CreatedAt is when this operation was first enqueued. Never overwritten on retry.
 	// Used by the oldest-age metric to detect stuck operations.
@@ -431,6 +452,8 @@ type PendingServiceDeletion struct {
 	ServiceName string
 	IsInbound   bool
 	Timestamp   string
+	// An interrupted outbound create cannot be revived as a registered gateway.
+	CreationIncomplete bool
 }
 
 // DiffTracker is the main struct that contains the state of the K8s and NRP services
@@ -478,14 +501,18 @@ type DiffTracker struct {
 	// to the InternalIPs its endpoints are registered under. Cleared by CompleteStartupReconciliation.
 	// Guarded by mu.
 	startupNodeIPs map[string][]string
+	// Preserve existing egress mappings but do not publish new ones from the startup LIST alone.
+	awaitingPodReplay bool
 
 	// Engine state management
 	pendingServiceOps       map[string]*ServiceOperationState
 	pendingEndpoints        map[string][]PendingEndpointUpdate
 	pendingPods             map[string][]PendingPodUpdate
+	bufferedPodRevision     uint64 // Incremented when an address is buffered; guarded by mu.
 	pendingServiceDeletions map[string]*PendingServiceDeletion
 	pendingPodDeletions     map[string]*PendingPodDeletion // key = "namespace/name"
 	podFinalizerGuards      map[string]*podFinalizerGuard
+	egressHolds             map[egressAddress][]*egressHold
 
 	// recoveredServiceFinalizers holds the UIDs of Services whose stuck finalizer startup left to
 	// the diff. An entry is cleared when that finalizer is actually removed, which is what closes
@@ -494,6 +521,10 @@ type DiffTracker struct {
 
 	// Selected BYO resource IDs retained through cleanup; guarded by mu.
 	byoNATGateways map[string]string
+	// Startup declarations whose backlink could not be verified. Never use these IDs for writes.
+	pendingBYOLinks map[string][]string
+	// Only finalized startup declarations for unregistered links. Discarded on registration or retirement.
+	startupBYOOwners map[string]map[egressPodOwner]string
 
 	// Communication channels
 	serviceUpdaterTrigger   chan bool

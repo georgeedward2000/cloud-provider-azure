@@ -167,10 +167,7 @@ func InitializeFromCluster(
 		currentLoadBalancersInNRP.Insert(name)
 	}
 
-	// Existence set of every Azure PIP name, independent of whether its address has been allocated
-	// yet. pipNameToIP only contains PIPs with an allocated IPAddress, so it must NOT be used to
-	// decide whether a PIP resource exists: a crash right after PIP creation (address still nil)
-	// would otherwise make finalizer/orphan recovery treat the PIP as absent and leak it.
+	// Include address-less PIPs from interrupted creations, not just allocated addresses.
 	pipNamesInAzure := pipNamesInAzureFromList(azurePIPs)
 
 	// Initialize DiffTracker with computed state
@@ -658,66 +655,41 @@ func recoverStuckFinalizers(
 				continue
 			}
 
-			egressLabel := outboundServiceName(pod.Labels[consts.PodLabelServiceEgressGateway])
-			waitForBYOUnlink := egressLabel != "" && dt.byoNATGatewayID(egressLabel) != "" &&
-				!dt.NRPResources.NATGateways.Has(egressLabel)
-			if pod.DeletionTimestamp == nil &&
-				(!waitForBYOUnlink || pod.Status.Phase == v1.PodRunning || pod.Status.Phase == v1.PodPending) {
-				continue
-			}
+			egressLabel := podEgressGatewayName(pod)
 			if egressLabel == "" {
 				continue
 			}
-
-			// Addresses may be empty if the pod was already terminating. The drain-gated entry holds
-			// the finalizer until every address leaves NRP (checked across all node locations).
-			podIPs := PodEgressAddresses(pod)
-			nodeIP := pod.Status.HostIP
-
-			// If addresses are already cleared, retain the finalizer until the initialization
-			// locations sync proves there is no unbacked NRP mapping for this egress service.
-			if len(podIPs) == 0 || nodeIP == "" {
-				logger.V(2).Info("Recovered no-IP pod finalizer for service-level NRP verification", "namespace", pod.Namespace, "pod", pod.Name, "egress", egressLabel)
-				podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
-				pendingPods[podKey] = &PendingPodDeletion{
-					Namespace:          pod.Namespace,
-					Name:               pod.Name,
-					UID:                string(pod.UID),
-					ServiceName:        egressLabel,
-					VerifyServiceDrain: true,
-					IsLastPod:          waitForBYOUnlink,
-					RecoveredAtStartup: true,
-					Timestamp:          time.Now().Format(time.RFC3339),
+			unregisteredBYO := !dt.NRPResources.NATGateways.Has(egressLabel) &&
+				(dt.byoNATGatewayID(egressLabel) != "" || len(dt.pendingBYOLinks[egressLabel]) != 0)
+			waitForBYOUnlink := unregisteredBYO && !dt.K8sResources.Egresses.Has(egressLabel)
+			if pod.DeletionTimestamp == nil &&
+				(!unregisteredBYO || pod.Status.Phase == v1.PodRunning || pod.Status.Phase == v1.PodPending) {
+				if unregisteredBYO && !waitForBYOUnlink {
+					dt.rememberStartupBYOOwner(egressLabel, pod)
 				}
-				podsRecovered++
-				// The finalizer is still on the pod; drain tracking owns its removal from here.
-				recordFinalizerRecoveryScheduled()
 				continue
 			}
 
-			logger.V(2).Info("Recovered stuck pod finalizer", "namespace", pod.Namespace, "pod", pod.Name, "egress", egressLabel, "location", nodeIP, "addresses", podIPs)
-			// The finalizer is still on the pod; drain tracking owns its removal from here.
-			recordFinalizerRecoveryScheduled()
-
-			// Collect for batch insertion (Issue 2.4: avoid lock contention)
-			// NOTE: We do NOT call DeletePod() because:
-			// 1. The pod was not counted in processK8sEgresses (we skip pods with DeletionTimestamp)
-			// 2. DeletePod would try to decrement a counter that doesn't include this pod
-			// 3. We just need to sync the address out of NRP and remove the finalizer
-			podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
-			pendingPods[podKey] = &PendingPodDeletion{
-				Namespace:   pod.Namespace,
-				Name:        pod.Name,
-				UID:         string(pod.UID),
-				ServiceName: egressLabel,
-				Addresses:   podIPs,
-				// Registered gateways are removed by the diff. Recovered unregistered BYO
-				// links must finish unlinking before their pod finalizers can be released.
-				IsLastPod: waitForBYOUnlink,
-				Timestamp: time.Now().Format(time.RFC3339),
-
+			// These Pods were not counted by processK8sEgresses. Only queue the drain.
+			pending := &PendingPodDeletion{
+				Namespace:          pod.Namespace,
+				Name:               pod.Name,
+				UID:                string(pod.UID),
+				ServiceName:        egressLabel,
+				IsLastPod:          waitForBYOUnlink,
+				Timestamp:          time.Now().Format(time.RFC3339),
 				RecoveredAtStartup: true,
 			}
+			podIPs := PodEgressAddresses(pod)
+			if len(podIPs) == 0 || pod.Status.HostIP == "" {
+				pending.VerifyServiceDrain = true
+				logger.V(2).Info("Recovered no-IP pod finalizer for service-level NRP verification", "namespace", pod.Namespace, "pod", pod.Name, "egress", egressLabel)
+			} else {
+				pending.Addresses = podIPs
+				logger.V(2).Info("Recovered stuck pod finalizer", "namespace", pod.Namespace, "pod", pod.Name, "egress", egressLabel, "location", pod.Status.HostIP, "addresses", podIPs)
+			}
+			pendingPods[pod.Namespace+"/"+pod.Name] = pending
+			recordFinalizerRecoveryScheduled()
 			podsRecovered++
 		}
 	}
@@ -781,7 +753,7 @@ func recoverUnlabelledPodFinalizers(ctx context.Context, dt *DiffTracker) (recov
 				if current.UID == pod.UID && podEgressGatewayName(current) != "" {
 					if current.DeletionTimestamp != nil {
 						dt.enqueuePodResolution(ctx, current)
-					} else if unlock, err := dt.lockPodFinalizer(ctx, key); err == nil {
+					} else if unlock, err := dt.lockPodForRegistration(ctx, key, current); err == nil {
 						dt.podInformerRegisterPodGuarded(ctx, current)
 						dt.mu.Lock()
 						pending = dt.pendingPodDeletions[key].forUID(string(pod.UID)) != nil
@@ -1264,17 +1236,18 @@ func fetchAzurePublicIPs(
 	return pips, pipNameToIP, nil
 }
 
-// pipNamesInAzureFromList collects every Public IP name from an Azure PIP enumeration, independent of
-// whether its address has been allocated. It is the resource-existence oracle for finalizer/orphan
-// recovery: unlike pipNameToIP (built only from PIPs with a non-nil IPAddress), it also counts a PIP
-// that was created but whose static address has not been allocated yet (a crash-window state), so
-// recovery neither strips a Service finalizer nor skips an orphan PIP that actually exists.
+// Inbound finalizers need name-based existence even before allocation. Only a CCM-owned
+// outbound PIP establishes a cleanup obligation for an unregistered gateway.
 func pipNamesInAzureFromList(pips []*armnetwork.PublicIPAddress) *utilsets.IgnoreCaseSet {
 	names := utilsets.NewString()
 	for _, pip := range pips {
-		if pip.Name != nil {
-			names.Insert(*pip.Name)
+		if pip == nil || pip.Name == nil {
+			continue
 		}
+		if identity, ok := identityFromPublicIPName(*pip.Name); ok && strings.HasSuffix(identity, consts.ServiceGatewayOutboundNameSuffix) && !ownsPublicIP(pip) {
+			continue
+		}
+		names.Insert(*pip.Name)
 	}
 	return names
 }
@@ -1340,6 +1313,7 @@ func (dt *DiffTracker) beginInitializationLocked() (deferredLocationsTrigger, de
 	default:
 	}
 	atomic.StoreInt32(&dt.isInitializing, 1)
+	dt.awaitingPodReplay = true
 	dt.initCompletionChecker = make(chan struct{})
 	return deferredLocationsTrigger, deferredServiceTrigger
 }
@@ -1499,6 +1473,9 @@ func scheduleOrphanedResourceDeletions(diffTracker *DiffTracker, currentLBsInAzu
 			}
 			// If NAT is desired in K8s, reconcileServices will handle it - NOT orphaned
 			if diffTracker.K8sResources.Egresses.Has(natName) {
+				if op := diffTracker.pendingServiceOps[natName]; op != nil && !op.Config.IsInbound {
+					op.outboundProgress = outboundCleanupRequired
+				}
 				logger.V(5).Info("Skipped Kubernetes NAT gateway", "natGateway", natName)
 				continue
 			}
@@ -1525,6 +1502,12 @@ func scheduleOrphanedResourceDeletions(diffTracker *DiffTracker, currentLBsInAzu
 			continue
 		}
 		uid, kind, _ := serviceIdentity(serviceName)
+		if kind == Outbound {
+			if op := diffTracker.pendingServiceOps[serviceName]; op != nil && !op.Config.IsInbound {
+				op.outboundProgress = outboundCleanupRequired
+			}
+			continue
+		}
 		if kind != Inbound || !isValidServiceUUID(uid) {
 			continue
 		}
@@ -1632,6 +1615,10 @@ func addOutboundIdentityToPod(k8s *K8sState, nodeIP, podIP, egressVal, podKey, p
 			InboundIdentities:      utilsets.NewString(),
 			PublicOutboundIdentity: "",
 		}
+	}
+	if pod.OutboundPodUID != "" && podUID != "" && pod.OutboundPodKey != podKey {
+		shared := k8s.shareEgress(egressAddress{nodeIP, podIP}, egressPodOwner{pod.OutboundPodKey, pod.OutboundPodUID}, pod.PublicOutboundIdentity)
+		shared.owners[egressPodOwner{podKey, podUID}] = egressVal
 	}
 	pod.PublicOutboundIdentity = egressVal
 	pod.OutboundPodKey = podKey

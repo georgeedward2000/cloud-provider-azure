@@ -18,6 +18,7 @@ package difftracker
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -159,6 +160,145 @@ func (dt *DiffTracker) UpdateK8sEndpoints(input UpdateK8sEndpointsInputType) []e
 	return dt.updateK8sEndpointsLocked(input)
 }
 
+func (k *K8sState) shareEgress(slot egressAddress, first egressPodOwner, service string) *sharedEgressAddress {
+	if k.sharedEgress == nil {
+		k.sharedEgress = make(map[egressAddress]*sharedEgressAddress)
+	}
+	shared := k.sharedEgress[slot]
+	if shared == nil {
+		shared = &sharedEgressAddress{owners: map[egressPodOwner]string{first: service}}
+		k.sharedEgress[slot] = shared
+	}
+	return shared
+}
+
+func (s *sharedEgressAddress) hasService(service string) bool {
+	for _, name := range s.owners {
+		if name == service {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sharedEgressAddress) uniqueService() string {
+	var service string
+	for _, name := range s.owners {
+		if service != "" && name != service {
+			return ""
+		}
+		service = name
+	}
+	return service
+}
+
+// Keep a unique acknowledged identity while its claim survives. A gateway registration
+// or an unacknowledged address write is not a serving binding.
+func (s *sharedEgressAddress) selectServing(registered *utilsets.IgnoreCaseSet) {
+	s.serving = ""
+	for _, name := range s.owners {
+		if registered.Has(name) {
+			if s.serving != "" && s.serving != name {
+				s.serving = ""
+				return
+			}
+			s.serving = name
+		}
+	}
+}
+
+// The representative carries the address ref-count. Publication also checks every
+// competing identity, so choosing a representative cannot authorize a new binding.
+func (dt *DiffTracker) selectSharedOwnerLocked(pod *Pod, shared *sharedEgressAddress, slot egressAddress) {
+	pod.PublicOutboundIdentity, pod.OutboundPodKey, pod.OutboundPodUID = "", "", ""
+	for owner, name := range shared.owners {
+		if shared.serving != "" && shared.serving != name {
+			continue
+		}
+		if slices.ContainsFunc(dt.pendingPods[name], func(p PendingPodUpdate) bool {
+			return p.PodUID == owner.uid && p.Location == slot.location && p.Address == slot.address
+		}) {
+			continue
+		}
+		if pod.OutboundPodKey == "" || owner.key < pod.OutboundPodKey {
+			pod.PublicOutboundIdentity, pod.OutboundPodKey, pod.OutboundPodUID = name, owner.key, owner.uid
+		}
+	}
+}
+
+func (dt *DiffTracker) shareEgressLocked(slot egressAddress, prior egressPodOwner, priorService string, owner egressPodOwner, service, serving string) {
+	if prior.key == "" || prior.uid == "" || owner.uid == "" || prior == owner {
+		return
+	}
+	if prior.key == owner.key && dt.K8sResources.sharedEgress[slot] == nil {
+		return
+	}
+	shared := dt.K8sResources.shareEgress(slot, prior, priorService)
+	if shared.owners[owner] == service {
+		return
+	}
+	if priorService != service && shared.uniqueService() == priorService {
+		shared.serving = ""
+		if serving == priorService && dt.NRPResources.Locations[slot.location].Addresses[slot.address].Services.Has(serving) {
+			shared.serving = serving
+		}
+	} else if shared.serving != service && shared.serving != serving {
+		// This registration began before another claimant observed a late acknowledgment.
+		shared.serving = ""
+	}
+	shared.owners[owner] = service
+	dt.holdEgressOwnerLocked(priorService, prior.key, prior.uid, slot)
+	dt.triggerLocationsUpdater()
+}
+
+func (dt *DiffTracker) removeSharedClaimLocked(slot egressAddress, service, key, uid string) bool {
+	shared := dt.K8sResources.sharedEgress[slot]
+	if shared == nil || uid == "" {
+		return false
+	}
+	for owner, name := range shared.owners {
+		if name != service || owner.uid != uid || key != "" && owner.key != key {
+			continue
+		}
+		delete(shared.owners, owner)
+		if service == shared.serving && !shared.hasService(service) {
+			shared.serving = ""
+		}
+		if identity := shared.uniqueService(); shared.serving == "" && identity != "" && (identity != service || len(shared.owners) == 1) {
+			for survivor, identity := range shared.owners {
+				if survivor.key != owner.key {
+					dt.holdEgressOwnerLocked(identity, survivor.key, survivor.uid, slot)
+				}
+			}
+		}
+		if len(shared.owners) == 1 {
+			delete(dt.K8sResources.sharedEgress, slot)
+		}
+		node := dt.K8sResources.Nodes[slot.location]
+		pod := node.Pods[slot.address]
+		if pod.OutboundPodUID == uid && pod.PublicOutboundIdentity == service {
+			dt.selectSharedOwnerLocked(&pod, shared, slot)
+			if pod.PublicOutboundIdentity != service {
+				if err := dt.decrementOutboundRefCount(service); err != nil {
+					dt.logger.V(4).Info("Could not decrement shared outbound address count", "service", service, "err", err)
+				}
+				dt.incrementOutboundRefCount(pod.PublicOutboundIdentity)
+			}
+			if pod.HasIdentities() {
+				node.Pods[slot.address] = pod
+			} else {
+				delete(node.Pods, slot.address)
+				if !node.HasPods() {
+					delete(dt.K8sResources.Nodes, slot.location)
+				}
+			}
+		}
+		dt.triggerLocationsUpdater()
+		return true
+	}
+	return false
+}
+
 func (dt *DiffTracker) addOrUpdatePod(input UpdatePodInputType) {
 	node, exists := dt.K8sResources.Nodes[input.Location]
 	if !exists {
@@ -265,32 +405,36 @@ func (dt *DiffTracker) updateK8sPodLocked(input UpdatePodInputType) error {
 		// this exact pod+identity is already counted (idempotent re-ADD, e.g. an
 		// informer resync). The comparison is case-insensitive because the counter
 		// is keyed on the lowercased identity.
-		oldIdentity := ""
-		alreadyExists := false
-		if node, nodeExists := dt.K8sResources.Nodes[input.Location]; nodeExists {
-			if pod, podExists := node.Pods[input.Address]; podExists {
-				oldIdentity = pod.PublicOutboundIdentity
-				if strings.EqualFold(oldIdentity, input.PublicOutboundIdentity) {
-					alreadyExists = true
-					dt.logger.V(4).Info("Pod already exists for service, skipping counter update",
-						"node", input.Location, "pod", input.Address, "service", input.PublicOutboundIdentity)
-				}
-			}
+		prior, exists := dt.K8sResources.Nodes[input.Location].Pods[input.Address]
+		oldIdentity := prior.PublicOutboundIdentity
+		if shared := dt.K8sResources.sharedEgress[egressAddress{input.Location, input.Address}]; shared != nil &&
+			oldIdentity != "" && shared.owners[egressPodOwner{input.PodKey, input.PodUID}] == input.PublicOutboundIdentity {
+			return nil
 		}
-
-		if !alreadyExists {
+		alreadyExists := exists && strings.EqualFold(oldIdentity, input.PublicOutboundIdentity)
+		if alreadyExists {
+			dt.logger.V(4).Info("Pod already exists for service, skipping counter update",
+				"node", input.Location, "pod", input.Address, "service", input.PublicOutboundIdentity)
+		} else {
 			// The pod's egress identity is changing (old -> new). Release the old
 			// identity's count before counting the new one, otherwise the old
 			// identity's counter would leak (a later remove decrements the new
 			// identity, never the old).
-			if !strings.EqualFold(oldIdentity, input.PublicOutboundIdentity) {
-				if err := dt.decrementOutboundRefCount(oldIdentity); err != nil {
-					return err
-				}
+			if err := dt.decrementOutboundRefCount(oldIdentity); err != nil {
+				return err
 			}
 			dt.incrementOutboundRefCount(input.PublicOutboundIdentity)
 		}
 		dt.addOrUpdatePod(input)
+		// Preserve the displaced UID's finalizer even if its DELETE arrives after the takeover.
+		if oldIdentity != "" && !alreadyExists && dt.queuePodServiceCleanupLocked(oldIdentity) {
+			if ns, name, ok := strings.Cut(prior.OutboundPodKey, "/"); ok && ns != "" && name != "" && prior.OutboundPodUID != "" {
+				dt.mergePodDeletionLocked(prior.OutboundPodKey, &PendingPodDeletion{
+					Namespace: ns, Name: name, UID: prior.OutboundPodUID, ServiceName: oldIdentity,
+					Addresses: []string{input.Address}, IsLastPod: true,
+				})
+			}
+		}
 		return nil
 	case Remove:
 		existed, err := dt.removePod(input)

@@ -1578,6 +1578,130 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		expectNoManagedNATGateway(egressName)
 	})
 
+	It("retires a BYO creation withdrawn between the startup list and pod informer replay", Label(slbCrashTestLabel), Serial, func(ctx SpecContext) {
+		if !IsCCMClusterConfigured() {
+			Skip("CCM access is required to witness the startup withdrawal")
+		}
+		ccm, err := NewCCMClusterClient()
+		Expect(err).NotTo(HaveOccurred())
+		scale, err := ccm.ClientSet.AppsV1().Deployments(ccm.Namespace).GetScale(ctx, ccmDeploymentName, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		if scale.Spec.Replicas != 1 {
+			Skip("the startup observation requires a single CCM replica")
+		}
+		suffix := ns.Name[len(ns.Name)-5:]
+		rg := byoResourceGroup(suffix)
+		identity := "byo-withdraw-" + suffix
+		service := outboundServiceName(identity)
+		addresses := createBYOAddresses(cs, rg, identity)
+		natID := createBYONATGateway(rg, identity, addresses)
+
+		By("Creating a running pod while CCM is down so no finalizer can mask the missing delete")
+		ccmToRestore = ccm
+		Expect(scaleCCMDeployment(ctx, ccm, 0)).To(Succeed())
+		Expect(waitForCCMFullyDown(ctx, ccm, GetCCMRecoveryTimeout())).To(Succeed())
+		createBYOEgressPods(cs, ns.Name, identity, rg, 1)
+		Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+		pods := cs.CoreV1().Pods(ns.Name)
+		member, err := pods.Get(ctx, egressPodName(identity, 0), metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(member.Status.PodIP).NotTo(BeEmpty())
+		Expect(member.Labels).To(HaveKeyWithValue(egressLabel, identity))
+		Expect(egressMemberFamiliesErr(member, addresses.ipv6 != "")).To(Succeed())
+		Expect(member.Finalizers).NotTo(ContainElement(serviceGatewayPodFinalizer))
+
+		By("Withdrawing the label after CCM lists the owner but before the filtered informer starts")
+		Expect(scaleCCMDeployment(ctx, ccm, 1)).To(Succeed())
+		var controller v1.Pod
+		var listed time.Time
+		Eventually(func() bool {
+			candidates, err := ccm.GetCCMPods(ctx)
+			if err != nil || len(candidates) != 1 {
+				return false
+			}
+			controller = candidates[0]
+			logs, err := ccm.GetCCMLogs(ctx, controller.Name, ccmContainerName)
+			if err != nil {
+				return false
+			}
+			var found bool
+			listed, found = ccmLogLineTime(logs, "Processed Kubernetes egress services")
+			return found
+		}, 3*time.Minute, time.Second).Should(BeTrue(), "CCM must log its startup egress list")
+		start := time.Now()
+		patch := fmt.Sprintf(`{"metadata":{"uid":%q,"labels":{%q:null}}}`, member.UID, egressLabel)
+		withdrawn, err := pods.Patch(ctx, member.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+		finished := time.Now()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(withdrawn.UID).To(Equal(member.UID))
+		Expect(withdrawn.Labels).NotTo(HaveKey(egressLabel))
+		Expect(withdrawn.Status.Phase).To(Equal(v1.PodRunning))
+		Expect(withdrawn.Finalizers).NotTo(ContainElement(serviceGatewayPodFinalizer),
+			"CCM already protected this pod; finalizer recovery could mask missed informer delivery")
+		Expect(egressMemberFamiliesErr(withdrawn, addresses.ipv6 != "")).To(Succeed())
+		Expect(waitForCCMFullyUp(ctx, ccm, GetCCMRecoveryTimeout())).To(Succeed())
+		ccmToRestore = nil
+		var logs string
+		var informerStarted time.Time
+		Eventually(func() bool {
+			logs, err = ccm.GetCCMLogs(ctx, controller.Name, ccmContainerName)
+			if err != nil {
+				return false
+			}
+			var found bool
+			informerStarted, found = ccmLogLineTime(logs, "Starting pod informer factory")
+			return found
+		}, 10*time.Minute, CCMRecoveryPollInterval).Should(BeTrue())
+		Expect(listed.Before(start) && finished.Before(informerStarted)).To(BeTrue(),
+			"withdrawal missed startup: listed=%s patch=%s..%s informer=%s", listed, start, finished, informerStarted)
+
+		By("Requiring actual retirement and no new creation burst for twenty minutes")
+		Eventually(func() error {
+			logs, err = ccm.GetCCMLogs(ctx, controller.Name, ccmContainerName)
+			if err != nil {
+				return err
+			}
+			return outboundRetirementErr(logs, service)
+		}, 6*time.Minute, defaultPollInterval).Should(Succeed())
+		eventuallyBYOUnlinked(identity, natID)
+		Expect(registeredAddressesMatchErr(service, nil)).To(Succeed())
+		checkRetirement := func() error {
+			current, err := ccm.ClientSet.CoreV1().Pods(ccm.Namespace).Get(ctx, controller.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if current.UID != controller.UID || current.DeletionTimestamp != nil {
+				return fmt.Errorf("CCM changed during retry observation")
+			}
+			for _, status := range current.Status.ContainerStatuses {
+				if status.Name == ccmContainerName && status.Ready && status.RestartCount == 0 {
+					logs, err := ccm.GetCCMLogs(ctx, controller.Name, ccmContainerName)
+					if err != nil {
+						return err
+					}
+					return outboundRetirementErr(logs, service)
+				}
+			}
+			return fmt.Errorf("CCM is no longer continuously ready")
+		}
+		Consistently(checkRetirement, 20*time.Minute, time.Minute).Should(Succeed())
+		Expect(checkRetirement()).To(Succeed())
+		Expect(outboundServiceGoneErr(identity)).To(Succeed())
+		Expect(byoNATGatewayLink(natID)).To(BeEmpty())
+		expectBYOResourcesExist(natID, addresses)
+		expectNoManagedNATGateway(identity)
+
+		By("Registering a new member of the same identity without the withdrawn address")
+		createBYOEgressPodsFrom(cs, ns.Name, identity, rg, 1, 1)
+		Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+		next, err := pods.Get(ctx, egressPodName(identity, 1), metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(egressMemberFamiliesErr(next, addresses.ipv6 != "")).To(Succeed())
+		eventuallyBYORegistered(cs, ns.Name, rg, identity, natID, 5*time.Minute)
+		deleteEgressPods(cs, ns.Name, identity)
+		eventuallyBYOUnlinked(identity, natID)
+	})
+
 	It("should unlink a BYO NAT Gateway whose pods were deleted while the controller was down", func() {
 		if !IsCCMClusterConfigured() {
 			Skip("CCM cluster access is not configured; cannot stop the cloud-controller-manager")
@@ -2386,6 +2510,116 @@ func untilRoleChangeApplies(attempt func(i int) bool) {
 		}
 		if time.Now().After(deadline) {
 			Fail("the role change on the cluster identity did not take effect within 20 minutes")
+		}
+	}
+}
+
+func egressMemberFamiliesErr(pod *v1.Pod, dualStack bool) error {
+	eligible, err := egressPodIPSet([]v1.Pod{*pod})
+	if err != nil {
+		return err
+	}
+	var v4, v6 bool
+	for address := range eligible {
+		v4 = v4 || ipFamily(address) == v1.IPv4Protocol
+		v6 = v6 || ipFamily(address) == v1.IPv6Protocol
+	}
+	if !v4 || dualStack && !v6 {
+		return fmt.Errorf("pod %s has insufficient eligible egress addresses for dualStack=%t: %v", pod.Name, dualStack, eligible)
+	}
+	return nil
+}
+
+func outboundRetirementErr(logs, service string) error {
+	uid := fmt.Sprintf("serviceUID=%q", service)
+	name := fmt.Sprintf("service=%q", service)
+	var operation string
+	var absent, retired bool
+	for line := range strings.Lines(logs) {
+		if !strings.Contains(line, uid) && !strings.Contains(line, name) {
+			continue
+		}
+		started := strings.Contains(line, "Started creating outbound service")
+		noMember := strings.Contains(line, "Could not resolve NAT Gateway for outbound service") && strings.Contains(line, "no active member pod")
+		if strings.Contains(line, "Created outbound service") || strings.Contains(line, "Registered outbound service with ServiceGateway") {
+			return fmt.Errorf("service %s was provisioned instead of withdrawing a memberless create", service)
+		}
+		if retired && (started || strings.Contains(line, "Scheduled service creation retry") ||
+			strings.Contains(line, "Parked service operation") || strings.Contains(line, "no active member pod")) {
+			return fmt.Errorf("outbound creation resumed after retirement: %s", strings.TrimSpace(line))
+		}
+		if started || noMember || strings.Contains(line, "Retired outbound service operation") {
+			_, tail, _ := strings.Cut(line, `correlationID="`)
+			id, _, ok := strings.Cut(tail, `"`)
+			if !ok || id == "" || operation != "" && operation != id {
+				return fmt.Errorf("unmatched operation for %s", service)
+			}
+			if started {
+				operation = id
+			} else if noMember && operation != "" {
+				absent = true
+			} else if absent {
+				retired = true
+			}
+		}
+	}
+	if operation == "" {
+		return fmt.Errorf("no creation attempt visible for %s; require CCM verbosity 5 and continuous logs", service)
+	}
+	if !absent {
+		return fmt.Errorf("no confirmed member absence for %s, operation %s", service, operation)
+	}
+	if !retired {
+		return fmt.Errorf("no operation retirement witnessed for %s", service)
+	}
+	return nil
+}
+
+func TestEgressMemberFamilies(t *testing.T) {
+	pod := &v1.Pod{Status: v1.PodStatus{
+		HostIP: "10.0.0.1", PodIPs: []v1.PodIP{{IP: "10.244.0.7"}, {IP: "fd01::7"}},
+	}}
+	if egressMemberFamiliesErr(pod, false) != nil || egressMemberFamiliesErr(pod, true) == nil {
+		t.Fatal("an IPv6 pod address without an IPv6 node location cannot establish dual-stack coverage")
+	}
+	pod.Status.HostIPs = []v1.HostIP{{IP: pod.Status.HostIP}, {IP: "fd00::1"}}
+	if err := egressMemberFamiliesErr(pod, true); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.PodIPs = pod.Status.PodIPs[1:]
+	if egressMemberFamiliesErr(pod, true) == nil {
+		t.Fatal("missing IPv4 address")
+	}
+}
+
+func TestOutboundRetirement(t *testing.T) {
+	const create = `"Started creating outbound service" serviceUID="test-natgw" correlationID="id"` + "\n"
+	const absent = `"Could not resolve NAT Gateway for outbound service" serviceUID="test-natgw" correlationID="id" err="no active member pod"` + "\n"
+	const start = create + absent
+	const retired = `"Retired outbound service operation" serviceUID="test-natgw" correlationID="id"`
+	const retry = `"Scheduled service creation retry" service="test-natgw"`
+	const burst = `"Parked service operation after exhausting its retry burst; will re-arm and retry after the cooldown" serviceUID="test-natgw"`
+	for _, tc := range []struct {
+		logs string
+		ok   bool
+	}{
+		{retry, false},
+		{`"Deleted outbound service" serviceUID="test-natgw" correlationID="id"`, false},
+		{retired, false},
+		{create + retired, false},
+		{create + strings.Replace(absent, "id", "other", 1) + retired, false},
+		{create + `"Created outbound service with BYO NAT Gateway" serviceUID="test-natgw" correlationID="id"` + "\n" + retired, false},
+		{start + `"Registered outbound service with ServiceGateway" serviceUID="test-natgw"` + "\n" + retired, false},
+		{absent + retired, false},
+		{start + strings.Replace(retired, "id", "other", 1), false},
+		{start + retry + "\n" + retired, true},
+		{start + retired + "\n" + retry, false},
+		{start + retired + "\n" + burst, false},
+		{start + retired + "\n" + `"Started creating outbound service" serviceUID="test-natgw" correlationID="other"`, false},
+		{start + retired + "\n" + `"Scheduled service creation retry" service="other-test-natgw"`, true},
+	} {
+		if err := outboundRetirementErr(tc.logs, "test-natgw"); (err == nil) != tc.ok {
+			t.Errorf("logs %q: expected retired=%v, got %v", tc.logs, tc.ok, err)
 		}
 	}
 }

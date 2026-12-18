@@ -66,6 +66,11 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/util/errutils"
 )
 
+// A Public IP read failed before ownership or a write could be established.
+type publicIPLookupError struct{ error }
+
+func (e publicIPLookupError) Unwrap() error { return e.error }
+
 // createOrUpdateManagedPublicIP creates or updates a Public IP and returns the Azure response.
 func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
 	pipName := ptr.Deref(pip.Name, "")
@@ -80,16 +85,16 @@ func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip ar
 	existing, err := dt.networkClientFactory.GetPublicIPAddressClient().Get(ctx, dt.config.ResourceGroup, pipName, nil)
 	if err != nil {
 		if exists, checkErr := errutils.CheckResourceExistsFromAzcoreError(err); checkErr != nil || exists {
-			return nil, fmt.Errorf("reading Public IP %q before creation: %w", pipName, err)
+			return nil, publicIPLookupError{fmt.Errorf("reading Public IP %q before creation: %w", pipName, err)}
 		}
 	} else {
 		if existing == nil {
-			return nil, fmt.Errorf("reading Public IP %q before creation returned no resource", pipName)
+			return nil, publicIPLookupError{fmt.Errorf("reading Public IP %q before creation returned no resource", pipName)}
 		}
 		if !ownsPublicIP(existing) {
 			ownershipErr := fmt.Errorf("public IP %q is not marked as CCM-managed", pipName)
 			if kind == Outbound {
-				return nil, egressRejectedError{ownershipErr}
+				return nil, publicIPLookupError{egressRejectedError{ownershipErr}}
 			}
 			return nil, ownershipErr
 		}
@@ -124,8 +129,11 @@ func (dt *DiffTracker) deletePublicIP(ctx context.Context, pipResourceGroup stri
 // deleteOwnedPublicIP returns true only when an owned address was deleted.
 func (dt *DiffTracker) deleteOwnedPublicIP(ctx context.Context, pipName string) (bool, error) {
 	pip, err := dt.getOwnedPublicIP(ctx, pipName)
-	if err != nil || pip == nil {
-		return false, err
+	if err != nil {
+		return false, publicIPLookupError{err}
+	}
+	if pip == nil {
+		return false, nil
 	}
 	deleteCtx, err := withResourceETag(ctx, fmt.Sprintf("Public IP %q", pipName), pip.Etag)
 	if err != nil {

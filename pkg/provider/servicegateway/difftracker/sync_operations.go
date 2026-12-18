@@ -127,11 +127,8 @@ func (dt *DiffTracker) getSyncLocationsAddressesLocked() LocationData {
 		locationUpdated := false
 
 		for address, pod := range node.Pods {
-			// Filter services: only include services that are StateCreated or exist in NRP
-			serviceRef := dt.createServiceRefFiltered(pod)
-
-			// Check if address exists in NRP and if service list changed
 			nrpAddressData, nrpAddrExists := nrpLocation.Addresses[address]
+			serviceRef := dt.createServiceRefFiltered(egressAddress{nodeIP, address}, pod, nrpAddressData.Services)
 
 			// Skip this address if:
 			// 1. No ready services AND address doesn't exist in NRP (nothing to sync)
@@ -201,7 +198,7 @@ func (dt *DiffTracker) getSyncNICPolicyLocationsLocked(preparation map[string]*n
 		}
 		hasTarget := false
 		visitAddress := func(address string, pod Pod) {
-			refs := dt.createServiceRefFiltered(pod)
+			refs := dt.createServiceRefFiltered(egressAddress{location, address}, pod, previous.Addresses[address].Services)
 			for _, uid := range pod.InboundIdentities.UnsortedList() {
 				if refs.Has(uid) && !dt.canPublishInboundLocked(preparation, location, address, uid) {
 					refs.Delete(uid)
@@ -324,7 +321,7 @@ func initializeLocation(exists bool) Location {
 // createServiceRefFiltered creates ServiceRef but only includes services that are StateCreated
 // This prevents LocationsUpdater from trying to sync locations for services still being created
 // Must be called with dt.mu held
-func (dt *DiffTracker) createServiceRefFiltered(pod Pod) *utilsets.IgnoreCaseSet {
+func (dt *DiffTracker) createServiceRefFiltered(slot egressAddress, pod Pod, registered *utilsets.IgnoreCaseSet) *utilsets.IgnoreCaseSet {
 	serviceRef := utilsets.NewString()
 
 	// Check inbound services (LoadBalancers)
@@ -334,13 +331,50 @@ func (dt *DiffTracker) createServiceRefFiltered(pod Pod) *utilsets.IgnoreCaseSet
 		}
 	}
 
-	// Check outbound service (NAT Gateway)
-	if pod.PublicOutboundIdentity != "" {
-		if dt.isServiceReadyToSync(pod.PublicOutboundIdentity, false) {
-			serviceRef.Insert(pod.PublicOutboundIdentity)
+	shared := dt.K8sResources.sharedEgress[slot]
+	identity := pod.PublicOutboundIdentity
+	if shared != nil {
+		identity = shared.serving
+		if identity == "" {
+			identity = shared.uniqueService()
 		}
 	}
-
+	if identity == "" || !dt.isServiceReadyToSync(identity, false) {
+		return serviceRef
+	}
+	serving := registered.Has(identity)
+	if dt.egressHeldLocked(slot, identity, serving) {
+		return serviceRef
+	}
+	if serving {
+		serviceRef.Insert(identity)
+	} else if !dt.awaitingPodReplay {
+		confirmed := func(owner egressPodOwner) bool {
+			group := dt.pendingPodDeletions[owner.key]
+			pending := group.forUID(owner.uid)
+			if pending == nil || !pending.ResolutionPending {
+				return true
+			}
+			if len(pending.collisionSlots) == 0 || slices.Contains(pending.collisionSlots, slot) || len(group.OtherUIDs) != 0 {
+				return false
+			}
+			// A newer GET can contradict an address not involved in the collision.
+			return pending.pendingRegistration == "" || pending.pendingRegistration == identity &&
+				slices.ContainsFunc(pending.registrationStart, func(h egressHold) bool { return h.slot == slot })
+		}
+		if shared == nil {
+			if confirmed(egressPodOwner{pod.OutboundPodKey, pod.OutboundPodUID}) {
+				serviceRef.Insert(identity)
+			}
+		} else {
+			for owner, name := range shared.owners {
+				if name == identity && confirmed(owner) {
+					serviceRef.Insert(identity)
+					break
+				}
+			}
+		}
+	}
 	return serviceRef
 }
 
