@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v12"
@@ -44,6 +45,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+	servicehelper "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
@@ -53,6 +55,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/securitygroupclient/mock_securitygroupclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	providerconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway/difftracker"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -265,6 +268,109 @@ func TestRuntimeStartFailureRollsBack(t *testing.T) {
 	case <-runtimeCtx.Done():
 	case <-time.After(time.Second):
 		t.Fatal("failed ServiceGateway runtime context was not cancelled")
+	}
+}
+
+func TestRegisterInformersRecoversTerminatingService(t *testing.T) {
+	const uid = "018a35d6-e54d-46a5-92f6-fbc258543acc"
+	const identity = uid + "-lb"
+	for _, mode := range []string{"retyped before initial list", "deletion after sync", "standard finalizer removed"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				service := &v1.Service{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "ns", Name: "web", UID: uid, ResourceVersion: "1",
+						Finalizers: []string{difftracker.ServiceGatewayServiceCleanupFinalizer, "example.com/keep"},
+					},
+					Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+				}
+				if mode != "deletion after sync" {
+					service.Spec.Type = v1.ServiceTypeClusterIP
+					service.DeletionTimestamp = ptr.To(metav1.Now())
+				}
+				if mode == "standard finalizer removed" {
+					service.Finalizers = append(service.Finalizers, servicehelper.LoadBalancerCleanupFinalizer)
+				}
+				kube := fake.NewSimpleClientset(service)
+				ctrl := gomock.NewController(t)
+				factory := mock_azclient.NewMockClientFactory(ctrl)
+				gateway := mock_servicegatewayclient.NewMockInterface(ctrl)
+				lbs := mock_loadbalancerclient.NewMockInterface(ctrl)
+				pips := mock_publicipaddressclient.NewMockInterface(ctrl)
+				factory.EXPECT().GetServiceGatewayClient().Return(gateway).AnyTimes()
+				factory.EXPECT().GetLoadBalancerClient().Return(lbs).AnyTimes()
+				factory.EXPECT().GetPublicIPAddressClient().Return(pips).AnyTimes()
+				tracker, err := difftracker.New(logr.Discard(),
+					difftracker.K8sState{Services: utilsets.NewString(identity), Egresses: utilsets.NewString(), Nodes: map[string]difftracker.Node{}},
+					difftracker.NRPState{LoadBalancers: utilsets.NewString(identity), NATGateways: utilsets.NewString(), Locations: map[string]difftracker.NRPLocation{}},
+					testDiffTrackerConfig(), factory, factory, &struct{ difftracker.NSGNodeProvider }{}, kube)
+				if !assert.NoError(t, err) {
+					return
+				}
+				informerFactory := informers.NewSharedInformerFactory(kube, 0)
+				services := informerFactory.Core().V1().Services()
+				tracker.SetServiceLister(services.Lister())
+				unregister, synced, err := RegisterInformers(informerFactory, tracker)
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer unregister()
+				informerFactory.Start(ctx.Done())
+				if !assert.True(t, cache.WaitForCacheSync(ctx.Done(), synced, services.Informer().HasSynced)) {
+					return
+				}
+				synctest.Wait()
+				api := kube.CoreV1().Services(service.Namespace)
+				if mode != "retyped before initial list" {
+					assert.Empty(t, tracker.GetServiceUpdaterTrigger())
+					current := service.DeepCopy()
+					current.ResourceVersion = "2"
+					if mode == "deletion after sync" {
+						current.DeletionTimestamp = ptr.To(metav1.Now())
+					} else {
+						current.Finalizers = []string{difftracker.ServiceGatewayServiceCleanupFinalizer, "example.com/keep"}
+					}
+					_, err = api.Update(ctx, current, metav1.UpdateOptions{})
+					assert.NoError(t, err)
+					synctest.Wait()
+				}
+				if !assert.NotEmpty(t, tracker.GetServiceUpdaterTrigger(), "the informer must schedule the missed deletion") {
+					return
+				}
+				var deleted bool
+				gomock.InOrder(
+					gateway.EXPECT().UpdateServices(gomock.Any(), "rg", gomock.Any(), gomock.Any()).Return(nil),
+					lbs.EXPECT().Delete(gomock.Any(), "rg", identity).Return(nil),
+					gateway.EXPECT().UpdateServices(gomock.Any(), "rg", gomock.Any(), gomock.Any()).Return(nil),
+					pips.EXPECT().Get(gomock.Any(), "rg", identity+"-pip", nil).Return(&armnetwork.PublicIPAddress{
+						Etag: ptr.To("etag"), Tags: map[string]*string{consts.ServiceGatewayManagedTagKey: ptr.To(consts.ServiceGatewayManagedTagValue)},
+					}, nil),
+					pips.EXPECT().Delete(gomock.Any(), "rg", identity+"-pip").DoAndReturn(func(context.Context, string, string) error {
+						deleted = true
+						return nil
+					}),
+				)
+				kube.ClearActions()
+				kube.PrependReactor("update", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+					assert.True(t, deleted, "the finalizer must protect the public IP until deletion succeeds")
+					return false, nil, nil
+				})
+				updater := difftracker.NewServiceUpdater(ctx, tracker, tracker.OnServiceCreationComplete, tracker.GetServiceUpdaterTrigger())
+				go updater.Run()
+				synctest.Wait()
+				updater.Stop()
+				assert.False(t, tracker.IsServiceTracked(identity))
+				got, err := api.Get(ctx, service.Name, metav1.GetOptions{})
+				if assert.NoError(t, err) {
+					assert.Equal(t, []string{"example.com/keep"}, got.Finalizers)
+				}
+				for _, action := range kube.Actions() {
+					assert.False(t, action.Matches("list", "services"), "the informer already supplied the namespace and name")
+				}
+			})
+		})
 	}
 }
 

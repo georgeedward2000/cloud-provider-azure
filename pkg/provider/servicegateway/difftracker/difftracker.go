@@ -141,6 +141,10 @@ func New(logger logr.Logger, k8s K8sState, nrp NRPState, config Config, networkC
 	}
 	diffTracker.NRPResources.OutboundNATGatewayIDs = nil
 
+	if nrp.unboundNATGateways.Len() != 0 {
+		diffTracker.pendingNATDrains = diffTracker.unboundNATsWithLocationsLocked()
+	}
+
 	// Seed the outbound ref-counter from egress pods already in the initial state
 	// so a later REMOVE can drive the counter to zero.
 	for location, node := range k8s.Nodes {
@@ -161,7 +165,7 @@ func New(logger logr.Logger, k8s K8sState, nrp NRPState, config Config, networkC
 						delete(shared.owners, owner)
 					}
 				}
-				shared.selectServing(nrp.Locations[location].Addresses[address].Services)
+				shared.selectServing(nrp.Locations[location].Addresses[address].Services, nrp.unboundNATGateways)
 				diffTracker.selectSharedOwnerLocked(&pod, shared, slot)
 				if len(shared.owners) < 2 {
 					delete(k8s.sharedEgress, slot)

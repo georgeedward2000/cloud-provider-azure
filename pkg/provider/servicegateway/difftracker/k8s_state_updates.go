@@ -194,10 +194,10 @@ func (s *sharedEgressAddress) uniqueService() string {
 
 // Keep a unique acknowledged identity while its claim survives. A gateway registration
 // or an unacknowledged address write is not a serving binding.
-func (s *sharedEgressAddress) selectServing(registered *utilsets.IgnoreCaseSet) {
+func (s *sharedEgressAddress) selectServing(registered, unbound *utilsets.IgnoreCaseSet) {
 	s.serving = ""
 	for _, name := range s.owners {
-		if registered.Has(name) {
+		if registered.Has(name) && !unbound.Has(name) {
 			if s.serving != "" && s.serving != name {
 				s.serving = ""
 				return

@@ -1195,7 +1195,7 @@ func TestReplacementPreservesPendingGateway(t *testing.T) {
 				survivor.Name = "survivor"
 				assert.NoError(t, kube.Tracker().Add(survivor))
 				dt.AddPodWithUID("old-natgw", "ns/survivor", "survivor", survivor.Status.HostIP, survivor.Status.PodIP)
-				selected, err := dt.egressMemberPod(ctx, "old-natgw", "ns", old.Name)
+				selected, err := dt.egressMemberPod(ctx, "old-natgw", "ns", old.Name, false)
 				assert.NoError(t, err)
 				assert.Equal(t, survivor, selected)
 			}

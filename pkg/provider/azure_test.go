@@ -61,6 +61,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	providerconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/privatelinkservice"
+	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway/difftracker"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/subnet"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/zone"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -2877,7 +2878,7 @@ func TestInitializeCloudFromConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("should build the network client factory before the compute one, with their own credentials and options", func(t *testing.T) {
+	checkClientFactories := func(t *testing.T, serviceGateway bool) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		az := GetTestCloud(ctrl)
@@ -2912,13 +2913,20 @@ func TestInitializeCloudFromConfig(t *testing.T) {
 			return azclient.NewClientFactory(config, armConfig, cloudConfig, cred, clientOptionsMutFn...)
 		}
 		defer func() { newARMClientFactory = azclient.NewClientFactory }()
-
-		err := az.InitializeCloudFromConfig(context.Background(), &providerconfig.Config{}, false, true)
+		cfg := providerconfig.Config{}
+		if serviceGateway {
+			cfg.ServiceGatewayEnabled = true
+			cfg.LoadBalancerSKU = consts.LoadBalancerSKUService
+			cfg.LoadBalancerBackendPoolConfigurationType = consts.LoadBalancerBackendPoolConfigurationTypePodIP
+		}
+		err := az.InitializeCloudFromConfig(context.Background(), &cfg, false, true)
 		if !assert.NoError(t, err) || !assert.Len(t, creds, 2) {
 			return
 		}
 		assert.Equal(t, staticTokenCredential("network"), creds[0])
 		assert.Equal(t, staticTokenCredential("compute"), creds[1])
+		sgwOptions := &arm.ClientOptions{}
+		difftracker.ConfigureManagedNATCleanup(sgwOptions)
 		for i := range creds {
 			assert.Same(t, &az.ARMClientConfig, armConfigs[i], "factory %d", i)
 			assert.Equal(t, cloud.AzurePublic.ActiveDirectoryAuthorityHost, clouds[i].ActiveDirectoryAuthorityHost, "factory %d", i)
@@ -2928,7 +2936,15 @@ func TestInitializeCloudFromConfig(t *testing.T) {
 			}
 			assert.Equal(t, i == 1, slices.Contains(applied.PerCallPolicies, policy.Policy(extraPolicy{})),
 				"only the compute factory gets the auth provider's extra client options (factory %d)", i)
+			assert.Equal(t, serviceGateway && i == 0, slices.Contains(applied.PerCallPolicies, sgwOptions.PerCallPolicies[0]),
+				"only the ServiceGateway network factory configures conditional managed NAT cleanup")
 		}
+	}
+	t.Run("should build the network client factory before the compute one, with their own credentials and options", func(t *testing.T) {
+		checkClientFactories(t, false)
+	})
+	t.Run("ServiceGateway network factory scopes NAT write preconditions", func(t *testing.T) {
+		checkClientFactories(t, true)
 	})
 
 	for failingCall, name := range []string{"network", "compute"} {

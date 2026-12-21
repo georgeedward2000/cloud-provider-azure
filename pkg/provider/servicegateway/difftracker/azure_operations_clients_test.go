@@ -655,9 +655,9 @@ func TestUnlinkNatGateway_Mock(t *testing.T) {
 	mockNAT.EXPECT().Get(gomock.Any(), "rg", "svc-natgw", gomock.Any()).Return(nil, notFoundError())
 
 	dt := &DiffTracker{networkClientFactory: mockFactory, config: testConfig()}
-	exists, canManage, err := dt.unlinkNatGateway(context.Background(), "sgw", "svc-natgw", "rg", "svc-natgw")
+	gateway, canManage, err := dt.unlinkNatGateway(context.Background(), "sgw", "svc-natgw", "rg", "svc-natgw")
 	assert.NoError(t, err)
-	assert.False(t, exists)
+	assert.Nil(t, gateway)
 	assert.True(t, canManage)
 }
 

@@ -659,7 +659,7 @@ func recoverStuckFinalizers(
 			if egressLabel == "" {
 				continue
 			}
-			unregisteredBYO := !dt.NRPResources.NATGateways.Has(egressLabel) &&
+			unregisteredBYO := !dt.NRPResources.hasBoundNATGateway(egressLabel) &&
 				(dt.byoNATGatewayID(egressLabel) != "" || len(dt.pendingBYOLinks[egressLabel]) != 0)
 			waitForBYOUnlink := unregisteredBYO && !dt.K8sResources.Egresses.Has(egressLabel)
 			if pod.DeletionTimestamp == nil &&
@@ -1122,6 +1122,8 @@ func fetchServiceGatewayServices(
 					nrp.OutboundNATGatewayIDs = make(map[string]string)
 				}
 				nrp.OutboundNATGatewayIDs[strings.ToLower(*service.Name)] = natGatewayID
+			} else {
+				nrp.unboundNATGateways = utilsets.SafeInsert(nrp.unboundNATGateways, *service.Name)
 			}
 		}
 	}

@@ -202,8 +202,8 @@ func (r *Runtime) LoadBalancer() (cloudprovider.LoadBalancer, bool) {
 	return r.loadBalancer, true
 }
 
-// RegisterInformers installs the shared Node and EndpointSlice handlers owned by ServiceGateway. It
-// returns a func that unregisters them and one that reports whether both received the initial list.
+// RegisterInformers installs the shared ServiceGateway handlers. Only Node and EndpointSlice
+// replay gate startup pruning; Service cleanup is independent of that inventory.
 func RegisterInformers(informerFactory informers.SharedInformerFactory, tracker *difftracker.DiffTracker) (func(), cache.InformerSynced, error) {
 	logger := log.Background().WithName("RegisterInformers")
 	removeHandler := func(informer cache.SharedIndexInformer, registration cache.ResourceEventHandlerRegistration, name string) {
@@ -281,7 +281,27 @@ func RegisterInformers(informerFactory informers.SharedInformerFactory, tracker 
 		return nil, nil, fmt.Errorf("register ServiceGateway EndpointSlice handlers: %w", err)
 	}
 
+	recoverDeletion := func(obj interface{}) {
+		service, ok := obj.(*v1.Service)
+		if !ok {
+			logger.Error(nil, "ServiceGateway Service event received unexpected object", "objectType", fmt.Sprintf("%T", obj))
+			return
+		}
+		tracker.RecoverServiceDeletion(service)
+	}
+	serviceInformer := informerFactory.Core().V1().Services().Informer()
+	serviceRegistration, err := serviceInformer.AddEventHandlerWithResyncPeriod(cache.ResourceEventHandlerFuncs{
+		AddFunc:    recoverDeletion,
+		UpdateFunc: func(_, current interface{}) { recoverDeletion(current) },
+	}, 0)
+	if err != nil {
+		removeHandler(endpointSliceInformer, endpointSliceRegistration, "EndpointSlice")
+		removeHandler(nodeInformer, nodeRegistration, "Node")
+		return nil, nil, fmt.Errorf("register ServiceGateway Service handlers: %w", err)
+	}
+
 	unregister := func() {
+		removeHandler(serviceInformer, serviceRegistration, "Service")
 		removeHandler(endpointSliceInformer, endpointSliceRegistration, "EndpointSlice")
 		removeHandler(nodeInformer, nodeRegistration, "Node")
 	}

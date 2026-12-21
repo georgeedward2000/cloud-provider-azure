@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/natgatewayclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/natgatewayclient/mock_natgatewayclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient"
@@ -1044,6 +1045,226 @@ func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 	}
 }
 
+func TestManagedNATGatewayConditionalCleanup(t *testing.T) {
+	const name = "payments-natgw"
+	cfg := testConfig()
+	id := fmt.Sprintf(consts.NatGatewayIDTemplate, cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, name)
+	for _, tc := range []struct {
+		name       string
+		linked     bool
+		wantDelete bool
+		wantRetry  bool
+	}{
+		{name: "created after NotFound"},
+		{name: "unchanged", wantDelete: true},
+		{name: "unlink changes version", linked: true, wantDelete: true},
+		{name: "asynchronous cleanup", linked: true, wantDelete: true},
+		{name: "delete poll NotFound", wantDelete: true, wantRetry: true},
+		{name: "resource NotFound on delete", wantDelete: true},
+		{name: "replaced before unlink", linked: true, wantRetry: true},
+		{name: "replaced after unlink", linked: true, wantDelete: true, wantRetry: true},
+		{name: "replacement in final response", linked: true, wantRetry: true},
+		{name: "no GUID in either response", linked: true, wantRetry: true},
+		{name: "different ID on read", wantRetry: true},
+		{name: "different ID after unlink", linked: true, wantRetry: true},
+		{name: "NotFound on unlink", linked: true, wantRetry: true},
+		{name: "incomplete unlink response", linked: true, wantRetry: true},
+		{name: "replaced before delete", wantDelete: true, wantRetry: true},
+		{name: "lost delete response", wantDelete: true, wantRetry: true},
+		{name: "missing ETag", wantRetry: true},
+		{name: "wildcard ETag", wantRetry: true},
+		{name: "blank link", wantRetry: true},
+		{name: "padded link", wantRetry: true},
+		{name: "wrong link type", wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := &armnetwork.NatGateway{
+				Name: ptr.To(name), ID: &id, Tags: managedResourceTags(), Etag: ptr.To("v1"),
+				Properties: &armnetwork.NatGatewayPropertiesFormat{ResourceGUID: ptr.To("original")},
+			}
+			if tc.linked {
+				live.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID())}
+			}
+			switch tc.name {
+			case "created after NotFound":
+				live = nil
+			case "no GUID in either response":
+				live.Properties.ResourceGUID = nil
+			case "different ID on read":
+				live.ID = ptr.To(id + "-other")
+			case "blank link":
+				live.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(" \t ")}
+			case "padded link":
+				live.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID() + " ")}
+			case "wrong link type":
+				live.Properties.ServiceGateway = &armnetwork.SubResource{ID: &id}
+			case "missing ETag":
+				live.Etag = nil
+			case "wildcard ETag":
+				live.Etag = ptr.To("*")
+			}
+			replace := func() {
+				live = &armnetwork.NatGateway{Name: ptr.To(name), ID: &id, Etag: ptr.To("replacement"),
+					Properties: &armnetwork.NatGatewayPropertiesFormat{ResourceGUID: ptr.To("other")}}
+			}
+			gets, puts, deletes := 0, 0, 0
+			poll := func(req *http.Request, status int) (*http.Response, error) {
+				resp, err := nsgResponse(req, status, map[string]any{"properties": map[string]string{"provisioningState": "Updating"}})
+				if err == nil {
+					resp.Header.Set("Azure-AsyncOperation", "https://management.azure.com/operations/"+req.Method)
+				}
+				return resp, err
+			}
+			transport := armNetworkTransportFunc(func(req *http.Request) (*http.Response, error) {
+				match := req.Header.Get("If-Match")
+				if strings.HasPrefix(req.URL.Path, "/operations/") {
+					assert.Equal(t, http.MethodGet, req.Method)
+					assert.Empty(t, match, "the NAT write precondition must not be sent to the polling endpoint")
+					if tc.name == "delete poll NotFound" {
+						return nsgResponse(req, http.StatusNotFound, nil)
+					}
+					if req.URL.Path == "/operations/DELETE" {
+						live = nil
+					}
+					return nsgResponse(req, http.StatusOK, map[string]string{"status": "Succeeded"})
+				}
+				assert.Equal(t, id, req.URL.Path)
+				switch req.Method {
+				case http.MethodGet:
+					gets++
+					assert.Empty(t, match)
+					if live == nil {
+						return nsgResponse(req, http.StatusNotFound, nil)
+					}
+					return nsgResponse(req, http.StatusOK, live)
+				case http.MethodPut:
+					puts++
+					assert.Equal(t, "v1", match)
+					if tc.name == "NotFound on unlink" {
+						return nsgResponse(req, http.StatusNotFound, nil)
+					}
+					if tc.name == "replaced before unlink" {
+						replace()
+					}
+					if match != "" && match != derefString(live.Etag) {
+						return nsgResponse(req, http.StatusPreconditionFailed, nil)
+					}
+					live.Properties.ServiceGateway = nil
+					live.Etag = ptr.To("v2")
+					switch tc.name {
+					case "asynchronous cleanup":
+						return poll(req, http.StatusCreated)
+					case "replacement in final response":
+						replace()
+						live.Tags = managedResourceTags()
+					case "different ID after unlink":
+						live.ID = ptr.To(id + "-other")
+					case "incomplete unlink response":
+						return nsgResponse(req, http.StatusOK, &armnetwork.NatGateway{Name: ptr.To(name)})
+					}
+					return nsgResponse(req, http.StatusOK, live)
+				case http.MethodDelete:
+					deletes++
+					want := "v1"
+					if tc.linked {
+						want = "v2"
+					}
+					assert.Equal(t, want, match)
+					if deletes == 1 {
+						switch tc.name {
+						case "resource NotFound on delete":
+							live = nil
+							return nsgResponse(req, http.StatusNotFound, nil)
+						case "delete poll NotFound", "asynchronous cleanup":
+							return poll(req, http.StatusAccepted)
+						case "replaced before delete", "replaced after unlink":
+							replace()
+						case "lost delete response":
+							replace()
+							return nsgResponse(req, http.StatusServiceUnavailable, nil)
+						}
+					}
+					if match != "" && match != derefString(live.Etag) {
+						return nsgResponse(req, http.StatusPreconditionFailed, nil)
+					}
+					live = nil
+					return nsgResponse(req, http.StatusNoContent, nil)
+				default:
+					return nil, fmt.Errorf("unexpected method %s", req.Method)
+				}
+			})
+			options := &arm.ClientOptions{
+				ClientOptions: azcore.ClientOptions{Transport: transport, Retry: policy.RetryOptions{
+					MaxRetries: 1, RetryDelay: time.Millisecond, MaxRetryDelay: time.Millisecond,
+				}},
+			}
+			ConfigureManagedNATCleanup(options)
+			client, err := natgatewayclient.New("sub", fakeCredential{}, options)
+			if !assert.NoError(t, err) {
+				return
+			}
+			ctrl := gomock.NewController(t)
+			factory := mock_azclient.NewMockClientFactory(ctrl)
+			sgw := mock_servicegatewayclient.NewMockInterface(ctrl)
+			factory.EXPECT().GetNatGatewayClient().Return(client).AnyTimes()
+			factory.EXPECT().GetServiceGatewayClient().Return(sgw).AnyTimes()
+			sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).AnyTimes()
+			sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).DoAndReturn(
+				func(_ context.Context, _, _ string, req armnetwork.ServiceGatewayUpdateServicesRequest) error {
+					assert.True(t, ptr.Deref(req.ServiceRequests[0].IsDelete, false))
+					if tc.name == "created after NotFound" {
+						replace()
+					}
+					return nil
+				}).AnyTimes()
+			if !tc.wantRetry {
+				pip := mock_publicipaddressclient.NewMockInterface(ctrl)
+				factory.EXPECT().GetPublicIPAddressClient().Return(pip).Times(2)
+				for _, pipName := range OutboundPublicIPNames(name) {
+					pip.EXPECT().Get(gomock.Any(), "rg", pipName, nil).Return(nil, notFoundError())
+				}
+			}
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = cfg, factory
+			dt.NRPResources.NATGateways.Insert(name)
+			pod := unlabelledFinalizerPod(nil, "last", "10.244.0.7")
+			dt.kubeClient = fake.NewSimpleClientset(pod)
+			dt.pendingPodDeletions["ns/p"] = &PendingPodDeletion{Namespace: "ns", Name: "p", UID: "last", ServiceName: name, IsLastPod: true}
+			attempt := func() error {
+				got := &outboundCompletion{}
+				outboundUpdater(dt, got).deleteOutboundService(name, "cleanup")
+				called, success, result := got.result()
+				assert.True(t, called)
+				assert.Equal(t, result == nil, success)
+				current, err := dt.kubeClient.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+				if assert.NoError(t, err) {
+					assert.Equal(t, !success, hasPodFinalizer(current))
+				}
+				return result
+			}
+			err = attempt()
+			assert.Equal(t, tc.wantRetry, err != nil, "%v", err)
+			assert.Equal(t, tc.wantRetry, dt.NRPResources.NATGateways.Has(name))
+			assert.Equal(t, 1+wantedCalls(tc.name == "asynchronous cleanup"), gets, "only the SDK's final GET may refresh an unlink")
+			assert.Equal(t, wantedCalls(tc.linked), puts)
+			assert.Equal(t, wantedCalls(tc.wantDelete)+wantedCalls(tc.name == "lost delete response"), deletes)
+			if tc.wantRetry && live != nil && !ownsNATGateway(live) {
+				var response *azcore.ResponseError
+				if assert.ErrorAs(t, err, &response) {
+					assert.Equal(t, http.StatusPreconditionFailed, response.StatusCode)
+				}
+				assert.NoError(t, attempt())
+				assert.Equal(t, 2, gets)
+			}
+			if tc.wantDelete && !tc.wantRetry {
+				assert.Nil(t, live)
+			} else {
+				assert.NotNil(t, live, "a missing or unconfirmed version must never authorize a delete")
+			}
+		})
+	}
+}
+
 func TestBYONATGatewayConditionalWrites(t *testing.T) {
 	const identity = "conditional-nat"
 	serviceName := outboundServiceName(identity)
@@ -1427,8 +1648,9 @@ func TestUnlinkNatGateway_ClearsReferencesOnTheWire(t *testing.T) {
 	mockFactory.EXPECT().GetNatGatewayClient().Return(mockNAT).AnyTimes()
 	mockNAT.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(&armnetwork.NatGateway{
-			Name: ptr.To(natName), Tags: managedResourceTags(),
+			Name: ptr.To(natName), ID: &natID, Tags: managedResourceTags(), Etag: ptr.To("v1"),
 			Properties: &armnetwork.NatGatewayPropertiesFormat{
+				ResourceGUID:         ptr.To("original"),
 				IdleTimeoutInMinutes: ptr.To[int32](4),
 				ServiceGateway:       &armnetwork.SubResource{ID: ptr.To(sgwID)},
 			},
@@ -1443,9 +1665,9 @@ func TestUnlinkNatGateway_ClearsReferencesOnTheWire(t *testing.T) {
 	dt.networkClientFactory = mockFactory
 	dt.config = testConfig()
 
-	exists, canManage, err := dt.unlinkNatGateway(context.Background(), sgwName, natName, "rg", natName)
+	gateway, canManage, err := dt.unlinkNatGateway(context.Background(), sgwName, natName, "rg", natName)
 	assert.NoError(t, err)
-	assert.True(t, exists)
+	assert.NotNil(t, gateway)
 	assert.True(t, canManage)
 
 	assert.Contains(t, string(sgwBody), `"publicNatGatewayId":null`,

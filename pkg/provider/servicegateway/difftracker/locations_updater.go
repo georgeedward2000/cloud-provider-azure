@@ -374,12 +374,20 @@ func (lu *LocationsUpdater) initPodFinalizersStillPending() bool {
 	return dt.blockingPodDeletionsLocked() > 0
 }
 
-// deletionsPending reports whether Service or Pod deletions remain after processing already-drained entries.
+// deletionsPending also covers withdrawals that must finish before a NAT can be rebound.
 func (lu *LocationsUpdater) deletionsPending() bool {
 	dt := lu.diffTracker
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
-	return len(dt.pendingServiceDeletions) > 0 || len(dt.pendingPodDeletions) > 0
+	// On a terminal response, Pod replay supplies the next attempt. Keep real
+	// deletions blocking, but do not hold startup on an unbound repair alone.
+	if len(dt.pendingServiceDeletions) > 0 {
+		return true
+	}
+	if atomic.LoadInt32(&dt.isInitializing) == 1 {
+		return dt.blockingPodDeletionsLocked() > 0
+	}
+	return len(dt.pendingPodDeletions) > 0 || len(dt.pendingNATDrains) > 0
 }
 
 // computeRetryBackoff returns a bounded, jittered backoff delay for the given 1-based attempt

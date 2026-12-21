@@ -137,8 +137,10 @@ publication on a policy-managed NIC. Protected new bindings still wait for the
 existing applied-LB handshake.
 Node Ready-only changes do not request NSG work.
 Unexpected custom rules on an owned NSG are rejected, not merged or overwritten.
-Service policy retirement uses the existing `DeleteService` path and startup
-recovery, not a separate Service informer handler.
+Service policy retirement uses the existing deletion and startup recovery paths.
+An SGW handler on the shared Service informer (no resync) also schedules deletion
+for a terminating, registered inbound Service that retains the SGW finalizer
+but lacks the Kubernetes load-balancer cleanup finalizer.
 No additional feature flag controls source filtering; an absent annotation adds
 no SGW restriction. Initial work is queued before the existing workers start.
 Generic startup Service reconciliation and ownership/admission diagnostics retain

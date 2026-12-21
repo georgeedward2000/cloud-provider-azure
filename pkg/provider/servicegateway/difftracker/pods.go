@@ -231,7 +231,8 @@ func (dt *DiffTracker) observeEgressLocked(slot egressAddress) egressObservation
 	observed := egressObservation{owner: egressPodOwner{tracked.OutboundPodKey, tracked.OutboundPodUID}}
 	if shared := dt.K8sResources.sharedEgress[slot]; shared != nil && shared.uniqueService() == "" {
 		observed.serving = shared.serving
-	} else if tracked.PublicOutboundIdentity != "" && dt.NRPResources.Locations[slot.location].Addresses[slot.address].Services.Has(tracked.PublicOutboundIdentity) {
+	} else if tracked.PublicOutboundIdentity != "" && !dt.NRPResources.unboundNATGateways.Has(tracked.PublicOutboundIdentity) &&
+		dt.NRPResources.Locations[slot.location].Addresses[slot.address].Services.Has(tracked.PublicOutboundIdentity) {
 		observed.serving = tracked.PublicOutboundIdentity
 	}
 	if observed.serving != "" && dt.egressHeldLocked(slot, observed.serving, true) {

@@ -16,6 +16,8 @@ limitations under the License.
 
 package difftracker
 
+import "k8s.io/apimachinery/pkg/util/sets"
+
 func (dt *DiffTracker) UpdateNRPLoadBalancers(syncServicesReturnType SyncServicesReturnType) {
 	defer dt.lockWithLatency("UpdateNRPLoadBalancers")()
 
@@ -35,13 +37,38 @@ func (dt *DiffTracker) UpdateNRPNATGateways(syncServicesReturnType SyncServicesR
 
 	for _, service := range syncServicesReturnType.Additions.UnsortedList() {
 		dt.NRPResources.NATGateways.Insert(service)
+		dt.NRPResources.unboundNATGateways.Delete(service)
 		dt.logger.V(5).Info("Added service to NRP NATGateways", "service", service)
 	}
 
 	for _, service := range syncServicesReturnType.Removals.UnsortedList() {
 		dt.NRPResources.NATGateways.Delete(service)
+		dt.NRPResources.unboundNATGateways.Delete(service)
 		dt.logger.V(5).Info("Removed service from NRP NATGateways", "service", service)
 	}
+	if dt.NRPResources.unboundNATGateways.Len() == 0 {
+		dt.NRPResources.unboundNATGateways = nil
+	}
+}
+
+// Check all interrupted registrations in one pass, not once per service.
+func (dt *DiffTracker) unboundNATsWithLocationsLocked() sets.Set[string] {
+	var draining sets.Set[string]
+	for _, locations := range []map[string]NRPLocation{dt.NRPResources.Locations, dt.pendingLocationUpdates} {
+		for _, location := range locations {
+			for _, address := range location.Addresses {
+				for _, name := range address.Services.UnsortedList() {
+					if dt.NRPResources.unboundNATGateways.Has(name) {
+						if draining == nil {
+							draining = sets.New[string]()
+						}
+						draining.Insert(name)
+					}
+				}
+			}
+		}
+	}
+	return draining
 }
 
 func (dt *DiffTracker) UpdateLocationsAddresses(locationData LocationData) {
@@ -112,6 +139,13 @@ func (dt *DiffTracker) UpdateLocationsAddresses(locationData LocationData) {
 	}
 	dt.completeLocationSyncLocked(locationData)
 	dt.acknowledgePodLocationSyncLocked()
+	if len(dt.pendingNATDrains) != 0 {
+		remaining := dt.unboundNATsWithLocationsLocked()
+		if len(remaining) < len(dt.pendingNATDrains) {
+			dt.triggerServiceUpdater()
+		}
+		dt.pendingNATDrains = remaining
+	}
 }
 
 func (dt *DiffTracker) hasInboundReferencesLocked(location NRPLocation) bool {

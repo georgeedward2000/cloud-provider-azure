@@ -33,6 +33,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
+	servicehelper "k8s.io/cloud-provider/service/helpers"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -309,6 +311,137 @@ func TestDeleteInboundService(t *testing.T) {
 
 		assert.Error(t, err)
 	})
+}
+
+func TestRecoverServiceDeletion(t *testing.T) {
+	const uid, host, ip = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "10.0.0.1", "10.244.0.7"
+	svc := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ns", Name: "web", UID: uid, DeletionTimestamp: ptr.To(metav1.Now()),
+			Finalizers: []string{ServiceGatewayServiceCleanupFinalizer},
+		},
+		Spec: v1.ServiceSpec{Type: v1.ServiceTypeClusterIP},
+	}
+	name := ServiceName(svc)
+	for _, mode := range []string{"live", "both finalizers", "no SGW finalizer", "replacement", "unregistered", "reserved"} {
+		t.Run(mode, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.K8sResources.Services.Insert(name)
+			dt.NRPResources.LoadBalancers.Insert(name)
+			event := svc.DeepCopy()
+			switch mode {
+			case "live":
+				event.DeletionTimestamp = nil
+			case "both finalizers":
+				event.Finalizers = append(event.Finalizers, servicehelper.LoadBalancerCleanupFinalizer)
+			case "no SGW finalizer":
+				event.Finalizers = []string{"example.com/keep"}
+			case "replacement":
+				event.UID = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+			case "unregistered":
+				dt.NRPResources.LoadBalancers.Delete(name)
+			case "reserved":
+				dt.NRPResources.ReservedOutboundServices = utilsets.NewString(name)
+			}
+			dt.RecoverServiceDeletion(event)
+			assert.True(t, dt.K8sResources.Services.Has(name))
+			assert.Empty(t, dt.pendingServiceOps)
+			assert.Empty(t, dt.pendingServiceDeletions)
+			assert.Empty(t, dt.serviceUpdaterTrigger)
+			assert.Empty(t, dt.locationsUpdaterTrigger)
+		})
+	}
+
+	t.Run("withdraw before deletion and preserve retry progress", func(t *testing.T) {
+		dt := newTestDiffTracker()
+		dt.NRPResources.LoadBalancers.Insert(name)
+		assert.NoError(t, dt.AddService(NewInboundServiceConfig(name, makeInboundConfig(80))))
+		dt.NRPResources.Locations[host] = NRPLocation{Addresses: map[string]NRPAddress{
+			ip: {Services: utilsets.NewString(name)},
+		}}
+		dt.RecoverServiceDeletion(svc)
+		op := dt.pendingServiceOps[name]
+		if !assert.NotNil(t, op) {
+			return
+		}
+		assert.Equal(t, StateDeletionPending, op.State)
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+		assert.NotEmpty(t, dt.locationsUpdaterTrigger)
+		assert.Equal(t, svc.Namespace, op.Config.Namespace)
+		assert.Equal(t, svc.Name, op.Config.Name)
+		dt.CheckPendingServiceDeletions()
+		assert.Equal(t, StateDeletionPending, op.State)
+		dt.UpdateLocationsAddresses(dt.GetSyncLocationsAddresses())
+		dt.CheckPendingServiceDeletions()
+		assert.Equal(t, StateDeletionInProgress, op.State)
+		drainTrigger(dt.serviceUpdaterTrigger)
+
+		op.RetryCount, op.RetriesExhausted = maxServiceRetries, true
+		op.NextRetryAt = time.Now().Add(parkReArmCooldown)
+		before := *op
+		dt.RecoverServiceDeletion(svc)
+		assert.Equal(t, before, *op)
+		assert.Empty(t, dt.serviceUpdaterTrigger)
+	})
+
+	t.Run("termination cancels a buffered recreate", func(t *testing.T) {
+		dt := newTestDiffTracker()
+		dt.NRPResources.LoadBalancers.Insert(name)
+		dt.DeleteService(name, true, false)
+		assert.NoError(t, dt.UpdateService(NewInboundServiceConfig(name, makeInboundConfig(80))))
+		op := dt.pendingServiceOps[name]
+		assert.True(t, op.RecreateAfterDeletion)
+		op.RetryCount, op.RetriesExhausted = maxServiceRetries, true
+		op.NextRetryAt = time.Now().Add(parkReArmCooldown)
+		deadline := op.NextRetryAt
+		dt.RecoverServiceDeletion(svc)
+		assert.True(t, op.RetriesExhausted)
+		assert.Equal(t, deadline, op.NextRetryAt)
+		dt.OnServiceCreationComplete(name, true, nil)
+		assert.NotContains(t, dt.pendingServiceOps, name)
+		assert.False(t, dt.K8sResources.Services.Has(name))
+	})
+}
+
+func TestInboundEnsureRacingServiceDeletion(t *testing.T) {
+	for _, mode := range []string{"during deletion", "after deletion", "replacement", "live retype"} {
+		t.Run(mode, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			live := newInboundService("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+			name := ServiceName(live)
+			dt.NRPResources.LoadBalancers.Insert(name)
+			dt.K8sResources.Services.Insert(name)
+			current := live.DeepCopy()
+			if mode == "live retype" {
+				dt.DeleteService(name, true, false)
+			} else {
+				current.DeletionTimestamp = ptr.To(metav1.Now())
+				current.Finalizers = []string{ServiceGatewayServiceCleanupFinalizer}
+				dt.RecoverServiceDeletion(current)
+			}
+			if mode == "after deletion" {
+				dt.UpdateNRPLoadBalancers(SyncServicesReturnType{Removals: utilsets.NewString(name)})
+				dt.OnServiceCreationComplete(name, true, nil)
+			}
+			if mode == "replacement" {
+				current = newInboundService("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+			}
+			dt.SetServiceLister(serviceListerWith(t, current))
+			assert.NoError(t, dt.ReconcileInboundService(live))
+			assert.Equal(t, mode == "live retype", dt.K8sResources.Services.Has(name))
+			if mode == "after deletion" {
+				assert.NotContains(t, dt.pendingServiceOps, name)
+				return
+			}
+			op := dt.pendingServiceOps[name]
+			assert.Equal(t, StateDeletionInProgress, op.State)
+			assert.Equal(t, mode == "live retype", op.RecreateAfterDeletion)
+			if mode == "replacement" {
+				assert.NoError(t, dt.ReconcileInboundService(current))
+				assert.Contains(t, dt.pendingServiceOps, ServiceName(current))
+			}
+		})
+	}
 }
 
 // TestEngineAddService_NewService tests adding a new service that doesn't exist in NRP
@@ -1243,6 +1376,38 @@ func TestEngineAddPod_DeletedDuringCreationNotResurrected(t *testing.T) {
 	}
 	if v, ok := dt.outboundIdentityPodRefCount.Load(egressName); ok {
 		assert.Equal(t, 0, v.(int), "ref-count must not drift after cancelled buffered pod")
+	}
+}
+
+func TestEngineAddPod_UnboundRegistrationCannotBeRevived(t *testing.T) {
+	const service, host, old, fresh = "payments-natgw", "10.0.0.1", "10.244.0.6", "10.244.0.7"
+	for _, mode := range []string{"before reconciliation", "service deletion", "last Pod withdrawal"} {
+		t.Run(mode, func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.NRPResources.NATGateways.Insert(service)
+			dt.NRPResources.unboundNATGateways = utilsets.NewString(service)
+			dt.NRPResources.Locations[host] = NRPLocation{Addresses: map[string]NRPAddress{old: {Services: utilsets.NewString(service)}}}
+			dt.pendingNATDrains = dt.unboundNATsWithLocationsLocked()
+			switch mode {
+			case "service deletion":
+				dt.DeleteService(service, false, false)
+			case "last Pod withdrawal":
+				dt.K8sResources.Egresses.Insert(service)
+				assert.NoError(t, dt.updateK8sPodLocked(UpdatePodInputType{PodOperation: Add, PublicOutboundIdentity: service,
+					PodKey: "ns/old", PodUID: "old", Location: host, Address: old}))
+				assert.True(t, dt.DeletePod(service, host, []string{old}, "ns", "old", "old").IsLastPod)
+			}
+			dt.AddPodWithUID(service, "ns/new", "new", host, fresh)
+			if op := dt.pendingServiceOps[service]; assert.NotNil(t, op) {
+				if mode == "before reconciliation" {
+					assert.Equal(t, StateNotStarted, op.State)
+				} else {
+					assert.Equal(t, StateDeletionPending, op.State)
+				}
+			}
+			assert.Len(t, dt.pendingPods[service], 1)
+			assert.False(t, dt.GetSyncLocationsAddresses().Locations[host].Addresses[fresh].ServiceRef.Has(service))
+		})
 	}
 }
 

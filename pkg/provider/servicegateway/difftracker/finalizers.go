@@ -1693,7 +1693,7 @@ func (dt *DiffTracker) processPodFinalizerGuarded(ctx context.Context, entry *pe
 	selected.startupBYO = nil
 	if name := podEgressGatewayName(pod); name != "" && name != completedService &&
 		!dt.podWantsEgressLocked(pod) && hasPodFinalizer(pod) && !selected.waitsForService(name) &&
-		dt.K8sResources.Egresses.Has(name) && !dt.NRPResources.NATGateways.Has(name) {
+		dt.K8sResources.Egresses.Has(name) && !dt.NRPResources.hasBoundNATGateway(name) {
 		if id := dt.startupBYOLinkLocked(name, dt.declaredBYOLink(pod, name)); id != "" {
 			selected.startupBYO = &startupBYOClaim{service: name, id: id}
 		}

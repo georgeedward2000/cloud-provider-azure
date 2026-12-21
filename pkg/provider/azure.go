@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -51,6 +53,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/routetable"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/securitygroup"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway"
+	"sigs.k8s.io/cloud-provider-azure/pkg/provider/servicegateway/difftracker"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/subnet"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/zone"
 	utilsets "sigs.k8s.io/cloud-provider-azure/pkg/util/sets"
@@ -436,10 +439,14 @@ func (az *Cloud) InitializeCloudFromConfig(ctx context.Context, config *azurecon
 
 	if az.ComputeClientFactory == nil && az.AuthProvider != nil {
 		var networkSubscriptionID, computeSubscriptionID string
+		var networkOptions []func(*arm.ClientOptions)
+		if serviceGatewayFullyEnabled {
+			networkOptions = append(networkOptions, difftracker.ConfigureManagedNATCleanup)
+		}
 		az.NetworkClientFactory, networkSubscriptionID, err = newCompatibleARMClientFactory(
 			az.getNetworkResourceSubscriptionID(),  // It would also fallback to compute subscription ID if network subscription ID is not set
 			az.AuthProvider.GetNetworkAzIdentity(), // It would fallback to compute credential if network credential is not set
-			&az.ARMClientConfig, clientOps.Cloud,
+			&az.ARMClientConfig, clientOps.Cloud, networkOptions...,
 		)
 		if err != nil {
 			return err

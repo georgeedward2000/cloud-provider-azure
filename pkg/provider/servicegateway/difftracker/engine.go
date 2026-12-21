@@ -27,6 +27,8 @@ import (
 
 	"github.com/google/uuid"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	servicehelper "k8s.io/cloud-provider/service/helpers"
 )
 
 // triggerLocationsUpdater sends a non-blocking trigger to the LocationsUpdater.
@@ -189,7 +191,7 @@ func (dt *DiffTracker) AddService(config ServiceConfig) error {
 			return nil
 		}
 	} else {
-		if dt.NRPResources.NATGateways.Has(serviceName) {
+		if dt.NRPResources.hasBoundNATGateway(serviceName) {
 			dt.mu.Unlock()
 			dt.logger.V(5).Info("Skipped existing NATGateway", "service", serviceName)
 			return nil
@@ -424,6 +426,17 @@ func (dt *DiffTracker) UpdateService(config ServiceConfig) error {
 		if dt.isReservedServiceLocked(serviceName) {
 			return fmt.Errorf("ServiceGateway service name %q is reserved", serviceName)
 		}
+		// Recovery can retire a UID after the controller reads it but before Ensure
+		// runs. Check the same informer cache before restoring desired membership.
+		if dt.serviceLister != nil && config.Namespace != "" && config.Name != "" && !dt.K8sResources.Services.Has(serviceName) {
+			current, err := dt.serviceLister.Services(config.Namespace).Get(config.Name)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+			if current == nil || current.DeletionTimestamp != nil || ServiceName(current) != serviceName {
+				return nil
+			}
+		}
 		dt.handleNICPolicyChangeLocked(config)
 		dt.K8sResources.Services.Insert(serviceName)
 
@@ -558,19 +571,40 @@ func (dt *DiffTracker) UpdateService(config ServiceConfig) error {
 	return nil
 }
 
-// DeleteService handles service deletion events for inbound (Load Balancer) services.
-// It marks the service for deletion and triggers DeletionChecker to verify locations are cleared.
+// RecoverServiceDeletion handles a deletion missed between the startup list and the
+// Service informer. The upstream controller only recognizes its own cleanup finalizer.
+func (dt *DiffTracker) RecoverServiceDeletion(service *v1.Service) {
+	if service == nil || service.DeletionTimestamp == nil || service.UID == "" ||
+		!hasServiceGatewayFinalizer(service) || servicehelper.HasLBFinalizer(service) {
+		return
+	}
+	dt.deleteService(ServiceName(service), true, false, service)
+}
+
 // DeleteService schedules a service for deletion. If isOrphan is true, the service is an orphaned
 // Azure resource (exists in Azure but not in ServiceGateway) and we skip the NRP existence check.
 func (dt *DiffTracker) DeleteService(serviceName string, isInbound bool, isOrphan bool) {
+	dt.deleteService(serviceName, isInbound, isOrphan, nil)
+}
+
+func (dt *DiffTracker) deleteService(serviceName string, isInbound, isOrphan bool, recovery *v1.Service) {
+	dt.mu.Lock()
+	if recovery != nil {
+		// An informer notification is not fresh delete intent. Do not restart an
+		// existing drain or retry, but a terminating UID cannot be recreated.
+		op := dt.pendingServiceOps[serviceName]
+		if !dt.NRPResources.LoadBalancers.Has(serviceName) || dt.isReservedServiceLocked(serviceName) ||
+			op != nil && (op.State == StateDeletionPending || op.State == StateDeletionInProgress) && !op.RecreateAfterDeletion {
+			dt.mu.Unlock()
+			return
+		}
+	}
 	defer func() {
 		updatePendingServiceOperationsMetric(dt)
 		updatePendingServiceDeletionsMetric(dt)
 		updatePendingOperationOldestAgeMetric(dt)
 		updateTrackedServicesMetric(dt)
 	}()
-
-	dt.mu.Lock()
 
 	if serviceName == "" {
 		dt.mu.Unlock()
@@ -667,7 +701,7 @@ func (dt *DiffTracker) DeleteService(serviceName string, isInbound bool, isOrpha
 			// (a LoadBalancer->ClusterIP flap); otherwise the deletion-success path would resurrect a
 			// service meant to be deleted, leaking its LB, public IP and ServiceGateway registration.
 			opState.RecreateAfterDeletion = false
-			if opState.RetriesExhausted {
+			if opState.RetriesExhausted && recovery == nil {
 				// A repeated delete is fresh intent: re-arm a delete that exhausted its retry budget
 				// so it dispatches again instead of leaking the Azure load balancer and public IP and
 				// leaving the Service stuck Terminating until the CCM restarts.
@@ -694,6 +728,11 @@ func (dt *DiffTracker) DeleteService(serviceName string, isInbound bool, isOrpha
 		resetRetryStateLocked(opState)
 	}
 
+	if recovery != nil {
+		config := &dt.pendingServiceOps[serviceName].Config
+		config.Namespace, config.Name = recovery.Namespace, recovery.Name
+	}
+
 	// Clear any buffered endpoints/pods for this service
 	delete(dt.pendingEndpoints, serviceName)
 	delete(dt.pendingPods, serviceName)
@@ -703,7 +742,7 @@ func (dt *DiffTracker) DeleteService(serviceName string, isInbound bool, isOrpha
 		ServiceName:        serviceName,
 		IsInbound:          isInbound,
 		Timestamp:          time.Now().Format(time.RFC3339),
-		CreationIncomplete: !isInbound && !dt.NRPResources.NATGateways.Has(serviceName),
+		CreationIncomplete: !isInbound && !dt.NRPResources.hasBoundNATGateway(serviceName),
 	}
 
 	// Proactively remove service from K8s state to trigger location cleanup
@@ -1293,7 +1332,7 @@ func (dt *DiffTracker) addPodLocked(serviceName, podKey, podUID, location, addre
 
 	// Check if service operation is tracked
 	opState, exists := dt.pendingServiceOps[serviceName]
-	ready := !exists && dt.NRPResources.NATGateways.Has(serviceName) ||
+	ready := !exists && dt.NRPResources.hasBoundNATGateway(serviceName) ||
 		exists && (opState.State == StateCreated || opState.State == StateUpdateInProgress)
 	if ready {
 		dt.cancelBufferedPodLocked(serviceName, location, address, podKey, podUID)
@@ -1310,7 +1349,7 @@ func (dt *DiffTracker) addPodLocked(serviceName, podKey, podUID, location, addre
 	if !exists {
 
 		// Check if service exists in NRP first (handles restart scenario and is more authoritative)
-		if dt.NRPResources.NATGateways.Has(serviceName) {
+		if ready {
 			dt.logger.V(5).Info("Added pod for existing service", "service", serviceName, "pod", podKey)
 			err := dt.updateK8sPodLocked(UpdatePodInputType{
 				PodOperation:           Add,
@@ -1955,7 +1994,7 @@ func (dt *DiffTracker) outboundCleanupRequiredLocked(serviceName string) bool {
 func (dt *DiffTracker) markOutboundServiceForDeletionLocked(serviceName string) bool {
 	dt.logger.V(5).Info("Marked service for deletion after last pod was removed", "service", serviceName)
 	opState, exists := dt.pendingServiceOps[serviceName]
-	incomplete := !dt.NRPResources.NATGateways.Has(serviceName)
+	incomplete := !dt.NRPResources.hasBoundNATGateway(serviceName)
 	if !exists {
 		dt.pendingServiceOps[serviceName] = &ServiceOperationState{
 			ServiceName:   serviceName,
@@ -2454,15 +2493,15 @@ func (dt *DiffTracker) checkInitializationComplete() {
 	dt.checkInitializationCompleteLocked()
 }
 
-// A deferred BYO lookup has its own service retry. Never defer the location drain,
+// A deferred repair retains its cleanup claims. Never defer the Pod's location drain,
 // an unresolved UID or a finalizer that still requires independent work.
 func (dt *DiffTracker) blockingPodDeletionsLocked() int {
-	if len(dt.pendingBYOLinks) == 0 && len(dt.byoNATGateways) == 0 {
+	if len(dt.pendingBYOLinks) == 0 && len(dt.byoNATGateways) == 0 && dt.NRPResources.unboundNATGateways.Len() == 0 {
 		return len(dt.pendingPodDeletions)
 	}
 	waiting := func(name string) bool {
 		op := dt.pendingServiceOps[name]
-		return op != nil && op.State == StateDeletionInProgress && dt.deferredBYORetryLocked(op)
+		return op != nil && op.State == StateDeletionInProgress && dt.outboundDeferredAtStartupLocked(op)
 	}
 	deferred := func(p *PendingPodDeletion) bool {
 		if p.ResolutionPending || p.VerifyUnknownEgressDrain {
@@ -2471,12 +2510,13 @@ func (dt *DiffTracker) blockingPodDeletionsLocked() int {
 		held := dt.holdsStartupBYOLinkLocked(p)
 		if held {
 			op := dt.pendingServiceOps[p.startupBYO.service]
-			if op == nil || !dt.deferredBYORetryLocked(op) {
+			if op == nil || !dt.outboundDeferredAtStartupLocked(op) {
 				return false
 			}
 		}
 		if p.ServiceCleanup == nil && p.IsLastPod {
-			return waiting(p.ServiceName) && dt.podLocationsDrainedLocked(p)
+			// The service wait already checks all confirmed and in-flight mappings.
+			return waiting(p.ServiceName)
 		}
 		for name, cleanup := range p.ServiceCleanup {
 			if cleanup.WaitForServiceDeletion {
@@ -2504,10 +2544,22 @@ func (dt *DiffTracker) blockingPodDeletionsLocked() int {
 	return count
 }
 
-func (dt *DiffTracker) deferredBYORetryLocked(op *ServiceOperationState) bool {
+func (dt *DiffTracker) outboundDeferredAtStartupLocked(op *ServiceOperationState) bool {
 	name := op.ServiceName
-	if op.Config.IsInbound || op.IsOrphan || op.RetryCount == 0 || op.NextRetryAt.IsZero() ||
-		!dt.K8sResources.Egresses.Has(name) || dt.NRPResources.NATGateways.Has(name) ||
+	if op.Config.IsInbound || op.IsOrphan {
+		return false
+	}
+	// A rejected withdrawal can need Pod replay before the first repair attempt.
+	if op.State == StateNotStarted && dt.pendingNATDrains.Has(name) {
+		return true
+	}
+	if op.RetryCount == 0 || op.NextRetryAt.IsZero() {
+		return false
+	}
+	if dt.NRPResources.unboundNATGateways.Has(name) {
+		return (op.State == StateNotStarted || op.State == StateDeletionInProgress) && !dt.pendingNATDrains.Has(name)
+	}
+	if !dt.K8sResources.Egresses.Has(name) || dt.NRPResources.NATGateways.Has(name) ||
 		len(dt.pendingBYOLinks[name]) == 0 && dt.byoNATGateways[name] == "" {
 		return false
 	}
@@ -2528,10 +2580,10 @@ func (dt *DiffTracker) checkInitializationCompleteLocked() {
 	// StateCreated ops remain tracked for runtime operations. Parked ops (CreationFailedTerminal or
 	// RetriesExhausted) self-heal in the background and must not hold initial sync open, or a single
 	// un-provisionable service would block cloud-provider init, which waits on a no-timeout context.
-	// A deferred BYO read also has a per-service retry; do not block unrelated startup work during backoff.
+	// BYO discovery and binding repairs have per-service retries; do not block unrelated startup work during backoff.
 	pendingOps := 0
 	for _, opState := range dt.pendingServiceOps {
-		deferred := opState.State == StateNotStarted && opState.CreationRejected || dt.deferredBYORetryLocked(opState)
+		deferred := opState.State == StateNotStarted && opState.CreationRejected || dt.outboundDeferredAtStartupLocked(opState)
 		if opState.State != StateCreated && !opState.CreationFailedTerminal && !opState.RetriesExhausted && !deferred {
 			if dt.needsLBPreparationLocked(opState) && !opState.NSGPrepared &&
 				dt.serviceHasLocationsInNRP(opState.ServiceName) {

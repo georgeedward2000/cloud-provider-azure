@@ -154,6 +154,20 @@ remains idempotent success. The body-based ETag policy does not handle DELETE.
 Live controls against NSG API `2026-03-01` confirmed stale ETags reject deletion
 with HTTP 412 while a current ETag permits it.
 
+## SGW managed NAT cleanup
+
+An absent managed NAT Gateway needs no DELETE. Check leftover Public IPs
+independently. For an owned, unshared gateway, use the inspected ETag for
+unlink and deletion. If unlink succeeds, use its returned ETag only after
+confirming the same ARM ID, resource GUID, managed tag and absent backlink.
+A stale precondition returns to the service worker for a fresh ownership check.
+
+The generated NAT client reuses the write context for polling. Only the SGW
+network factory installs `ConfigureManagedNATCleanup`, which keeps the managed
+NAT write precondition off polling and final GETs. A DELETE 404 means the NAT
+is absent; an operation-status 404 does not. Offline SDK tests verify request
+headers and retry handling, not enforcement by the NAT resource provider.
+
 ## Public-IP Recording Tests
 
 The generated public-IP concurrency test uses a real stale ETag rather than a

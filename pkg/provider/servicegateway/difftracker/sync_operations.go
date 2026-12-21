@@ -66,7 +66,13 @@ func (dt *DiffTracker) GetSyncNRPNATGateways() SyncServicesReturnType {
 
 // getSyncNRPNATGatewaysLocked is the lock-free body. Callers must hold dt.mu.
 func (dt *DiffTracker) getSyncNRPNATGatewaysLocked() SyncServicesReturnType {
-	return dt.getSyncServicesLocked(dt.K8sResources.Egresses, dt.NRPResources.NATGateways)
+	result := dt.getSyncServicesLocked(dt.K8sResources.Egresses, dt.NRPResources.NATGateways)
+	for _, name := range dt.NRPResources.unboundNATGateways.UnsortedList() {
+		if dt.K8sResources.Egresses.Has(name) {
+			result.Additions.Insert(name)
+		}
+	}
+	return result
 }
 
 func (dt *DiffTracker) getSyncServicesLocked(desired, registered *utilsets.IgnoreCaseSet) SyncServicesReturnType {
@@ -385,7 +391,7 @@ func (dt *DiffTracker) createServiceRefFiltered(slot egressAddress, pod Pod, reg
 // Must be called with dt.mu held
 func (dt *DiffTracker) isServiceReadyToSync(serviceName string, isInbound bool) bool {
 	existsInNRP := (isInbound && dt.NRPResources.LoadBalancers.Has(serviceName)) ||
-		(!isInbound && dt.NRPResources.NATGateways.Has(serviceName))
+		(!isInbound && dt.NRPResources.hasBoundNATGateway(serviceName))
 
 	if opState, exists := dt.pendingServiceOps[serviceName]; exists {
 		// The key is shared by inbound (Service UID) and outbound (egress label) identities, so this
@@ -428,7 +434,7 @@ func (dt *DiffTracker) GetSyncOperations() *SyncDiffTrackerReturnType {
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 
-	if dt.deepEqualLocked() {
+	if dt.NRPResources.unboundNATGateways.Len() == 0 && dt.deepEqualLocked() {
 		return &SyncDiffTrackerReturnType{SyncStatus: AlreadyInSync}
 	}
 

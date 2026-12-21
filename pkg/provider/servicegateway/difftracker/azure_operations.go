@@ -73,6 +73,10 @@ func (e publicIPLookupError) Unwrap() error { return e.error }
 
 // createOrUpdateManagedPublicIP creates or updates a Public IP and returns the Azure response.
 func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip armnetwork.PublicIPAddress) (*armnetwork.PublicIPAddress, error) {
+	return dt.createOrUpdateManagedPublicIPIf(ctx, pip, nil)
+}
+
+func (dt *DiffTracker) createOrUpdateManagedPublicIPIf(ctx context.Context, pip armnetwork.PublicIPAddress, confirm func() error) (*armnetwork.PublicIPAddress, error) {
 	pipName := ptr.Deref(pip.Name, "")
 	if pipName == "" {
 		return nil, fmt.Errorf("createOrUpdateManagedPublicIP: pip name is empty")
@@ -101,6 +105,11 @@ func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip ar
 		pip.Tags = existing.Tags
 		pip.Etag = existing.Etag
 	}
+	if confirm != nil {
+		if err := confirm(); err != nil {
+			return nil, publicIPLookupError{err}
+		}
+	}
 	dt.logger.V(2).Info("Creating or updating public IP", "pip", pipName, "resourceGroup", dt.config.ResourceGroup)
 
 	response, err := dt.networkClientFactory.GetPublicIPAddressClient().CreateOrUpdate(ctx, dt.config.ResourceGroup, pipName, pip)
@@ -128,6 +137,10 @@ func (dt *DiffTracker) deletePublicIP(ctx context.Context, pipResourceGroup stri
 
 // deleteOwnedPublicIP returns true only when an owned address was deleted.
 func (dt *DiffTracker) deleteOwnedPublicIP(ctx context.Context, pipName string) (bool, error) {
+	return dt.deleteOwnedPublicIPIf(ctx, pipName, nil)
+}
+
+func (dt *DiffTracker) deleteOwnedPublicIPIf(ctx context.Context, pipName string, confirm func() error) (bool, error) {
 	pip, err := dt.getOwnedPublicIP(ctx, pipName)
 	if err != nil {
 		return false, publicIPLookupError{err}
@@ -138,6 +151,11 @@ func (dt *DiffTracker) deleteOwnedPublicIP(ctx context.Context, pipName string) 
 	deleteCtx, err := withResourceETag(ctx, fmt.Sprintf("Public IP %q", pipName), pip.Etag)
 	if err != nil {
 		return false, err
+	}
+	if confirm != nil {
+		if err := confirm(); err != nil {
+			return false, publicIPLookupError{err}
+		}
 	}
 	if err := dt.deletePublicIP(deleteCtx, dt.config.ResourceGroup, pipName); err != nil {
 		return false, err
@@ -202,6 +220,25 @@ func withNATGatewayETag(ctx context.Context, natGatewayName string, etag *string
 	return withResourceETag(ctx, fmt.Sprintf("BYO NAT Gateway %q", natGatewayName), etag)
 }
 
+type managedNATCleanup struct{}
+
+// ConfigureManagedNATCleanup keeps the write's If-Match off the SDK's poll and final GETs.
+func ConfigureManagedNATCleanup(options *arm.ClientOptions) {
+	options.PerCallPolicies = append(options.PerCallPolicies, managedNATCleanup{})
+}
+
+func (managedNATCleanup) Do(req *policy.Request) (*http.Response, error) {
+	ctx := req.Raw().Context()
+	if req.Raw().Method == http.MethodGet && ctx.Value(managedNATCleanup{}) != nil {
+		req = req.WithContext(policy.WithHTTPHeader(ctx, nil))
+	}
+	return req.Next()
+}
+
+func withManagedNATETag(ctx context.Context, name string, etag *string) (context.Context, error) {
+	return withResourceETag(context.WithValue(ctx, managedNATCleanup{}, true), fmt.Sprintf("NAT Gateway %q", name), etag)
+}
+
 func withResourceETag(ctx context.Context, resource string, etag *string) (context.Context, error) {
 	version := strings.TrimSpace(ptr.Deref(etag, ""))
 	if version == "" || version == "*" {
@@ -238,8 +275,12 @@ func (dt *DiffTracker) deleteNatGateway(ctx context.Context, natGatewayResourceG
 	}
 	dt.logger.V(2).Info("Deleting NAT Gateway", "natGateway", natGatewayName, "resourceGroup", natGatewayResourceGroup)
 
-	err := dt.networkClientFactory.GetNatGatewayClient().Delete(ctx, natGatewayResourceGroup, natGatewayName)
-	if _, err := errutils.CheckResourceExistsFromAzcoreError(err); err != nil {
+	if err := dt.networkClientFactory.GetNatGatewayClient().Delete(ctx, natGatewayResourceGroup, natGatewayName); err != nil {
+		// A missing operation-status URL does not establish that the NAT is gone.
+		var response *azcore.ResponseError
+		if errors.As(err, &response) && isResponseForMethod(response, http.MethodDelete) && response.StatusCode == http.StatusNotFound {
+			return nil
+		}
 		return fmt.Errorf("deleting NAT Gateway %q in resource group %q: %w", natGatewayName, natGatewayResourceGroup, err)
 	}
 
@@ -268,22 +309,42 @@ func (dt *DiffTracker) getNatGatewayByID(ctx context.Context, natGatewayID strin
 	return dt.getNatGateway(ctx, parsed.ResourceGroupName, parsed.Name)
 }
 
-// unlinkNatGateway clears service references before unlinking the gateway.
-// For managed gateways, canManage distinguishes preflight errors from write errors
-// so callers retain their existing cleanup policy without repeating the reads.
-func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName, serviceName, natGatewayResourceGroup, natGatewayName string) (exists, canManage bool, err error) {
+// A nil gateway with no error means NotFound. Only a verified managed version
+// may be deleted; canManage also permits cleanup of leftover IPs after NotFound.
+func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName, serviceName, natGatewayResourceGroup, natGatewayName string) (*armnetwork.NatGateway, bool, error) {
+	return dt.unlinkNatGatewayIf(ctx, serviceGatewayName, serviceName, natGatewayResourceGroup, natGatewayName, nil)
+}
+
+func (dt *DiffTracker) unlinkNatGatewayIf(ctx context.Context, serviceGatewayName, serviceName, natGatewayResourceGroup, natGatewayName string, confirm func() error) (*armnetwork.NatGateway, bool, error) {
 	dt.logger.V(2).Info("Disassociating NAT Gateway from Service Gateway", "natGateway", natGatewayName, "serviceGateway", serviceGatewayName, "resourceGroup", natGatewayResourceGroup)
 
 	managed := strings.EqualFold(natGatewayResourceGroup, dt.config.ResourceGroup)
 	natGateway, exists, err := dt.getNatGateway(ctx, natGatewayResourceGroup, natGatewayName)
 	if err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 	if !exists {
-		return false, true, nil
+		return nil, true, nil
+	}
+	if natGateway == nil {
+		return nil, false, fmt.Errorf("reading NAT Gateway %q returned no resource", natGatewayName)
 	}
 	if managed && !ownsNATGateway(natGateway) {
-		return true, false, nil
+		return natGateway, false, nil
+	}
+	linked := natGatewayServiceGatewayID(natGateway)
+	if managed && natGateway.Properties != nil {
+		ref := natGateway.Properties.ServiceGateway
+		if ref != nil && !azcore.IsNullValue(ref) && !strings.EqualFold(linked, dt.config.ServiceGatewayResourceID()) {
+			// An incomplete reference is not evidence that another gateway owns the link.
+			other, err := arm.ParseResourceID(linked)
+			if err != nil || !strings.EqualFold(other.String(), linked) ||
+				!strings.EqualFold(other.ResourceType.String(), "Microsoft.Network/serviceGateways") ||
+				other.Parent == nil || !strings.EqualFold(other.Parent.ResourceType.String(), arm.ResourceGroupResourceType.String()) {
+				return natGateway, false, fmt.Errorf("NAT Gateway %q has an unknown Service Gateway link", natGatewayName)
+			}
+			return natGateway, false, nil
+		}
 	}
 
 	// Step 1: clear the ServiceGateway-side reference if it still has one.
@@ -293,14 +354,26 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 		services, err = nil, nil
 	}
 	if err != nil {
-		return exists, false, fmt.Errorf("getting Service Gateway services: %w", err)
+		return natGateway, false, fmt.Errorf("getting Service Gateway services: %w", err)
 	}
 	natGatewayID := fmt.Sprintf(consts.NatGatewayIDTemplate, dt.config.networkResourceSubscriptionID(), natGatewayResourceGroup, natGatewayName)
 	if otherServiceName := otherServiceUsingNATGateway(services, serviceName, natGatewayID); otherServiceName != "" {
 		dt.logger.V(2).Info("Skipped unlinking NAT Gateway because another service uses it", "natGateway", natGatewayName, "service", otherServiceName)
-		return exists, false, nil
+		return natGateway, false, nil
 	}
-	canManage = true
+	if managed {
+		if !strings.EqualFold(derefString(natGateway.ID), natGatewayID) || !strings.EqualFold(derefString(natGateway.Name), natGatewayName) {
+			return natGateway, false, fmt.Errorf("NAT Gateway %q returned a missing or mismatched identity", natGatewayID)
+		}
+		if natGateway.Properties == nil {
+			return natGateway, false, fmt.Errorf("NAT Gateway %q has an unknown Service Gateway link", natGatewayID)
+		}
+	}
+	if confirm != nil {
+		if err := confirm(); err != nil {
+			return natGateway, false, egressLookupError{error: err}
+		}
+	}
 
 	var serviceToBeUpdated *armnetwork.ServiceGatewayService
 	for _, service := range services {
@@ -324,7 +397,7 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 			},
 		}
 		if err := dt.updateNRPServices(ctx, serviceGatewayName, updateServicesRequest); err != nil {
-			return exists, canManage, fmt.Errorf("updating Service Gateway to disassociate NAT Gateway %q: %w", natGatewayName, err)
+			return natGateway, true, fmt.Errorf("updating Service Gateway to disassociate NAT Gateway %q: %w", natGatewayName, err)
 		}
 	}
 
@@ -332,25 +405,45 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 	// Service Gateway. This runs independently of Step 1 so a retry after a
 	// partial failure still reconciles the NAT gateway.
 	if !managed && natGateway.Properties == nil {
-		return true, false, fmt.Errorf("NAT Gateway %q was read without its properties; link state is unknown", natGatewayID)
+		return natGateway, false, fmt.Errorf("NAT Gateway %q was read without its properties; link state is unknown", natGatewayID)
 	}
-	if linked := natGatewayServiceGatewayID(natGateway); linked != "" && strings.EqualFold(linked, dt.config.ServiceGatewayResourceID()) {
-		updateCtx := ctx
-		if !managed {
+	if !managed && linked == "" && dt.hasUnboundNAT(serviceName) && !settledBYODetach(natGateway) {
+		return natGateway, false, fmt.Errorf("NAT Gateway %q has not confirmed detachment", natGatewayID)
+	}
+	if linked != "" && strings.EqualFold(linked, dt.config.ServiceGatewayResourceID()) {
+		var updateCtx context.Context
+		if managed {
+			updateCtx, err = withManagedNATETag(ctx, natGatewayName, natGateway.Etag)
+		} else {
 			updateCtx, err = withNATGatewayETag(ctx, natGatewayName, natGateway.Etag)
-			if err != nil {
-				return exists, canManage, err
-			}
+		}
+		if err != nil {
+			return natGateway, false, err
 		}
 		// See above: a plain nil would be omitted from the payload rather than clearing the field.
 		natGateway.Properties.ServiceGateway = azcore.NullValue[*armnetwork.SubResource]()
-		if _, err := dt.networkClientFactory.GetNatGatewayClient().CreateOrUpdate(updateCtx, natGatewayResourceGroup, natGatewayName, *natGateway); err != nil {
-			return exists, canManage, fmt.Errorf("updating NAT Gateway %q to remove Service Gateway reference: %w", natGatewayName, err)
+		updated, err := dt.networkClientFactory.GetNatGatewayClient().CreateOrUpdate(updateCtx, natGatewayResourceGroup, natGatewayName, *natGateway)
+		if err != nil {
+			status, _ := extractAzureErrorInfo(err)
+			canManage := status != http.StatusPreconditionFailed && status != http.StatusNotFound
+			return natGateway, canManage, fmt.Errorf("updating NAT Gateway %q to remove Service Gateway reference: %w", natGatewayName, err)
+		}
+		if managed {
+			// The unlink changes the ETag. A final poll can already see a replacement.
+			guid := derefString(natGateway.Properties.ResourceGUID)
+			if !ownsNATGateway(updated) || updated.Properties == nil || strings.TrimSpace(guid) == "" ||
+				!strings.EqualFold(derefString(updated.ID), natGatewayID) ||
+				!strings.EqualFold(derefString(updated.Name), natGatewayName) ||
+				!strings.EqualFold(derefString(updated.Properties.ResourceGUID), guid) ||
+				updated.Properties.ServiceGateway != nil && !azcore.IsNullValue(updated.Properties.ServiceGateway) {
+				return natGateway, false, fmt.Errorf("NAT Gateway %q changed or was not confirmed unlinked", natGatewayID)
+			}
+			natGateway = updated
 		}
 	}
 
 	dt.logger.V(5).Info("Disassociated NAT Gateway from Service Gateway", "natGateway", natGatewayName, "serviceGateway", serviceGatewayName, "resourceGroup", natGatewayResourceGroup)
-	return exists, canManage, nil
+	return natGateway, true, nil
 }
 
 // updateNRPSGWServices updates services in the Service Gateway

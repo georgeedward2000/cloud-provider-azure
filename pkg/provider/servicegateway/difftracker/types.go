@@ -302,6 +302,8 @@ type NRPState struct {
 	LoadBalancers *utilsets.IgnoreCaseSet
 	// NATGateways holds registered canonical outbound SGW names. BYO resource names may differ.
 	NATGateways *utilsets.IgnoreCaseSet
+	// Unbound registrations still require cleanup, but cannot serve Pods.
+	unboundNATGateways *utilsets.IgnoreCaseSet
 	// Startup snapshot with lowercase identities; live cleanup uses byoNATGateways.
 	OutboundNATGatewayIDs map[string]string
 	// Startup orphan-sweep exclusions; normal reconciliation rechecks ownership.
@@ -311,6 +313,10 @@ type NRPState struct {
 	// Locations is keyed by node/VM IP (e.g. "10.0.0.1"). "Location" here is
 	// an SGW concept identifying a node, not an Azure region (e.g. "eastus2").
 	Locations map[string]NRPLocation
+}
+
+func (nrp *NRPState) hasBoundNATGateway(name string) bool {
+	return nrp.NATGateways.Has(name) && !nrp.unboundNATGateways.Has(name)
 }
 
 type Pod struct {
@@ -481,6 +487,7 @@ type DiffTracker struct {
 
 	dirtyNICPolicies        sets.Set[string]
 	pendingLocationUpdates  map[string]NRPLocation
+	pendingNATDrains        sets.Set[string] // Unbound startup registrations with old address mappings.
 	mayHaveNICPolicies      bool
 	locationRecoveryPending bool
 

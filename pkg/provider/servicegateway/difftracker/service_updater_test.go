@@ -705,6 +705,20 @@ func (m *outboundMocks) expectNoManagedOutboundResources(identity string, calls 
 	}
 }
 
+func managedNATGateway(name string) *armnetwork.NatGateway {
+	cfg := testConfig()
+	return &armnetwork.NatGateway{
+		Name: ptr.To(name), Tags: managedResourceTags(), Etag: ptr.To("v1"),
+		ID:         ptr.To(fmt.Sprintf(consts.NatGatewayIDTemplate, cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, name)),
+		Properties: &armnetwork.NatGatewayPropertiesFormat{ResourceGUID: ptr.To("original")},
+	}
+}
+
+func (m *outboundMocks) expectDetachedManagedNAT(name string, calls int) {
+	m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(managedNATGateway(name), nil).Times(calls)
+	m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).Times(calls)
+}
+
 // expectNoDisassociation makes Step 1 of deleteOutboundService a clean no-op: the ServiceGateway
 // reports no matching service and the NAT Gateway is already gone.
 func (m *outboundMocks) expectNoDisassociation() {
@@ -836,7 +850,7 @@ func TestGuardDeleteOutboundService_RemovesLastPodFinalizerOnlyAfterNATGatewayDe
 	kube := fake.NewSimpleClientset(pod)
 
 	m := newOutboundMocks(ctrl)
-	m.expectNoDisassociation()
+	m.expectDetachedManagedNAT(serviceName, 1)
 	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(1)
 
 	// Captured at the instant the NAT Gateway delete runs.
@@ -908,7 +922,7 @@ func TestGuardDeleteOutboundService_FinalizerRemovalFailureReportsFailure(t *tes
 	})
 
 	m := newOutboundMocks(ctrl)
-	m.expectNoDisassociation()
+	m.expectDetachedManagedNAT(serviceName, 1)
 	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(1)
 	m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(nil).Times(1)
 	m.expectOwnedPublicIPs(serviceName, 1)
@@ -941,7 +955,7 @@ func TestServiceUpdaterDeleteOutboundService_HappyPath(t *testing.T) {
 	defer ctrl.Finish()
 
 	m := newOutboundMocks(ctrl)
-	m.expectNoDisassociation()
+	m.expectDetachedManagedNAT(serviceName, 1)
 	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(1)
 	m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(nil).Times(1)
 	m.expectOwnedPublicIPs(serviceName, 1)
@@ -980,10 +994,10 @@ func TestServiceUpdaterDeleteOutboundService_StepFailuresRetain(t *testing.T) {
 			defer ctrl.Finish()
 
 			m := newOutboundMocks(ctrl)
-			m.expectNoDisassociation()
+			m.expectDetachedManagedNAT(serviceName, 1)
 			m.sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Return(tc.unregister).AnyTimes()
-			m.nat.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.natDel).AnyTimes()
+			m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(tc.natDel).Times(1)
 			m.expectOwnedPublicIPs(serviceName, 1)
 			m.pip.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.pipDel).AnyTimes()
 
@@ -1013,7 +1027,7 @@ func TestServiceUpdaterDeleteOutboundService_ToleratesAlreadyDeleted(t *testing.
 	m.expectNoDisassociation()
 	m.sgw.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(&azcore.ResponseError{StatusCode: http.StatusNotFound}).AnyTimes()
-	m.nat.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(notFoundError()).AnyTimes()
+	m.nat.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	for _, name := range OutboundPublicIPNames(serviceName) {
 		m.pip.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError()).Times(1)
 	}
@@ -1056,7 +1070,7 @@ func TestServiceUpdaterDeleteOutboundService_RejectedBYOKeepsUnownedPublicIPs(t 
 			}
 			m.expectNoDisassociation()
 			m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(1)
-			m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(notFoundError()).Times(1)
+			m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Times(0)
 			for _, name := range OutboundPublicIPNames(serviceName) {
 				m.pip.EXPECT().Get(gomock.Any(), "rg", name, gomock.Any()).
 					Return(&armnetwork.PublicIPAddress{Name: ptr.To(name), Tags: tc.tags}, nil).Times(1 + wantedCalls(tc.linkErr != nil))
@@ -1462,7 +1476,7 @@ func TestGuardDeleteOutboundService_NATDeleteFailureRetainsLastPodFinalizer(t *t
 	kube := fake.NewSimpleClientset(pod)
 
 	m := newOutboundMocks(ctrl)
-	m.expectNoDisassociation()
+	m.expectDetachedManagedNAT(serviceName, 1)
 	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).AnyTimes()
 	// The NAT Gateway teardown fails, so the Azure resource is still live afterwards.
 	m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(errors.New("nat gateway delete failed")).Times(1)
@@ -1524,7 +1538,7 @@ func TestGuardDeleteOutboundService_FinalizerReleasedOnRetryAfterNATFailure(t *t
 	})
 
 	m := newOutboundMocks(ctrl)
-	m.expectNoDisassociation()
+	m.expectDetachedManagedNAT(serviceName, 2)
 	m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).AnyTimes()
 	// First attempt fails, second succeeds.
 	gomock.InOrder(
@@ -1700,19 +1714,15 @@ func TestDeleteOutboundService_CountsSwallowedDisassociationFailure(t *testing.T
 		defer ctrl.Finish()
 		m := newOutboundMocks(ctrl)
 
-		gateway := &armnetwork.NatGateway{
-			Name: ptr.To(serviceName), Tags: managedResourceTags(),
-			Properties: &armnetwork.NatGatewayPropertiesFormat{
-				ServiceGateway: &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID())},
-			},
-		}
+		gateway := managedNATGateway(serviceName)
+		gateway.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID())}
 		var unlinkErr error
 		if disassociationFails {
 			unlinkErr = errors.New("NRP unavailable")
 		}
 		m.nat.EXPECT().Get(gomock.Any(), "rg", serviceName, nil).Return(gateway, nil).Times(1)
 		m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).Times(1)
-		m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).Return(nil, unlinkErr).Times(1)
+		m.nat.EXPECT().CreateOrUpdate(gomock.Any(), "rg", serviceName, gomock.Any()).Return(managedNATGateway(serviceName), unlinkErr).Times(1)
 		m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).Times(1)
 		m.nat.EXPECT().Delete(gomock.Any(), "rg", serviceName).Return(nil).Times(1)
 		m.expectOwnedPublicIPs(serviceName, 1)
@@ -1912,18 +1922,17 @@ func TestServiceUpdaterCleanupManagedOutboundResources(t *testing.T) {
 	identity := outboundServiceName("leftover")
 	cfg := testConfig()
 	boom := errors.New("ARM unavailable")
-	owned := &armnetwork.NatGateway{
-		Name: ptr.To(identity), Tags: managedResourceTags(), Properties: &armnetwork.NatGatewayPropertiesFormat{},
-	}
+	owned := managedNATGateway(identity)
 	missingPIPs := func(m *outboundMocks) {
 		for _, name := range OutboundPublicIPNames(identity) {
 			m.pip.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(nil, notFoundError()).Times(1)
 		}
 	}
 	for _, tc := range []struct {
-		name    string
-		setup   func(*outboundMocks)
-		wantErr bool
+		name        string
+		setup       func(*outboundMocks)
+		wantErr     bool
+		wantErrText string
 	}{
 		{name: "no leftovers require no writes", setup: func(m *outboundMocks) {
 			m.expectNoManagedOutboundResources(identity, 1)
@@ -1931,6 +1940,11 @@ func TestServiceUpdaterCleanupManagedOutboundResources(t *testing.T) {
 		{name: "foreign NAT and its Public IPs are untouched", setup: func(m *outboundMocks) {
 			m.nat.EXPECT().Get(gomock.Any(), "rg", identity, nil).
 				Return(&armnetwork.NatGateway{Name: ptr.To(identity)}, nil).Times(1)
+		}},
+		{name: "blank link blocks switching to BYO", wantErrText: "unknown Service Gateway link", setup: func(m *outboundMocks) {
+			gateway := managedNATGateway(identity)
+			gateway.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(" ")}
+			m.nat.EXPECT().Get(gomock.Any(), "rg", identity, nil).Return(gateway, nil)
 		}},
 		{name: "NAT used by the default service is untouched", setup: func(m *outboundMocks) {
 			m.nat.EXPECT().Get(gomock.Any(), "rg", identity, nil).Return(owned, nil).Times(1)
@@ -1967,7 +1981,10 @@ func TestServiceUpdaterCleanupManagedOutboundResources(t *testing.T) {
 		{name: "NAT disappears after inspection and its owned Public IPs are still cleaned", setup: func(m *outboundMocks) {
 			m.nat.EXPECT().Get(gomock.Any(), "rg", identity, nil).Return(owned, nil).Times(1)
 			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).Times(1)
-			m.nat.EXPECT().Delete(gomock.Any(), "rg", identity).Return(notFoundError()).Times(1)
+			m.nat.EXPECT().Delete(gomock.Any(), "rg", identity).Return(&azcore.ResponseError{
+				StatusCode:  http.StatusNotFound,
+				RawResponse: &http.Response{Request: &http.Request{Method: http.MethodDelete}},
+			}).Times(1)
 			m.expectOwnedPublicIPs(identity, 1)
 			for _, name := range OutboundPublicIPNames(identity) {
 				m.pip.EXPECT().Delete(gomock.Any(), "rg", name).Return(nil).Times(1)
@@ -1998,8 +2015,10 @@ func TestServiceUpdaterCleanupManagedOutboundResources(t *testing.T) {
 			tc.setup(m)
 			dt := newTestDiffTracker()
 			dt.config, dt.networkClientFactory = cfg, m.factory
-			err := outboundUpdater(dt, &outboundCompletion{}).cleanupManagedOutboundResources(context.Background(), identity, "cleanup")
-			if tc.wantErr {
+			err := outboundUpdater(dt, &outboundCompletion{}).cleanupManagedOutboundResources(context.Background(), identity, "cleanup", nil)
+			if tc.wantErrText != "" {
+				assert.ErrorContains(t, err, tc.wantErrText)
+			} else if tc.wantErr {
 				assert.ErrorIs(t, err, boom)
 			} else {
 				assert.NoError(t, err)
@@ -2067,6 +2086,9 @@ func TestServiceUpdaterCreateOutboundService_ManagedToBYORetry(t *testing.T) {
 								assert.NotContains(t, nats, "rg/"+identity, "managed NAT must be cleaned before linking BYO")
 							}
 							nat.Etag = ptr.To(`W/"nat-version"`)
+							if rg == "rg" {
+								nat.Properties.ResourceGUID = ptr.To("original")
+							}
 							nats[rg+"/"+name] = &nat
 							return &nat, nil
 						}).AnyTimes()
@@ -2904,7 +2926,7 @@ func TestServiceUpdaterRetiresObsoleteOutboundCreate(t *testing.T) {
 				case "lost write":
 					dt.OnServiceCreationComplete(service, false, errors.New("registration response lost"))
 					m.expectNoManagedOutboundResources(service, 1)
-					m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Return(notFoundError())
+					m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Times(0)
 					m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil)
 				default:
 					m.nat.EXPECT().Get(gomock.Any(), "rg", service, nil).DoAndReturn(
@@ -2912,7 +2934,7 @@ func TestServiceUpdaterRetiresObsoleteOutboundCreate(t *testing.T) {
 							cleanupReads.Add(1)
 							return nil, notFoundError()
 						}).AnyTimes()
-					m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Return(notFoundError()).AnyTimes()
+					m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Times(0)
 					m.pip.EXPECT().Get(gomock.Any(), "rg", gomock.Any(), nil).Return(nil, notFoundError()).AnyTimes()
 					m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).Return(nil).AnyTimes()
 				}
@@ -3118,7 +3140,7 @@ func TestOutboundDeletionRetriesUnconfirmedReplacement(t *testing.T) {
 				dt.reconcileEgressPodUpdate(old, next)
 				unregisters := 0
 				m.expectNoManagedOutboundResources(service, 2)
-				m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Return(notFoundError()).Times(2)
+				m.nat.EXPECT().Delete(gomock.Any(), "rg", service).Times(0)
 				m.sgw.EXPECT().UpdateServices(gomock.Any(), "rg", "sgw", gomock.Any()).DoAndReturn(
 					func(context.Context, string, string, armnetwork.ServiceGatewayUpdateServicesRequest) error {
 						unregisters++
@@ -3410,7 +3432,7 @@ func TestOutboundWithdrawalWithExistingManagedGateway(t *testing.T) {
 				assert.NoError(t, kube.Tracker().Update(v1.SchemeGroupVersion.WithResource("pods"), gone, "ns"))
 				dt.podInformerRemovePod(pod)
 			}
-			owned := &armnetwork.NatGateway{Name: ptr.To(service), Tags: managedResourceTags(), Properties: &armnetwork.NatGatewayPropertiesFormat{}}
+			owned := managedNATGateway(service)
 			m.nat.EXPECT().Get(gomock.Any(), "rg", service, nil).Return(owned, nil)
 			var users []*armnetwork.ServiceGatewayService
 			var usersErr error
@@ -3857,7 +3879,7 @@ func TestServiceUpdaterNoMemberObservationDoesNotCancelConcurrentIntent(t *testi
 				assert.False(t, op.CreationRejected)
 				assert.True(t, op.NextRetryAt.After(time.Now()))
 			}
-			member, err := dt.egressMemberPod(ctx, service, "", "")
+			member, err := dt.egressMemberPod(ctx, service, "", "", false)
 			assert.NoError(t, err)
 			assert.Equal(t, next, member)
 		})
@@ -4137,7 +4159,7 @@ func TestEgressMemberPod(t *testing.T) {
 			if tc.trigger != "" {
 				podNS = "ns"
 			}
-			got, err := dt.egressMemberPod(context.Background(), identity, podNS, tc.trigger)
+			got, err := dt.egressMemberPod(context.Background(), identity, podNS, tc.trigger, false)
 			var reads []string
 			for _, action := range kube.Actions() {
 				if action.GetVerb() == "get" {
@@ -4170,7 +4192,7 @@ func TestEgressMemberPod_ReadsTheTriggeringPodWithoutTheLock(t *testing.T) {
 	defer dt.mu.Unlock()
 	result := make(chan *v1.Pod, 1)
 	go func() {
-		pod, _ := dt.egressMemberPod(context.Background(), outboundServiceName("egress-a"), "ns", "a")
+		pod, _ := dt.egressMemberPod(context.Background(), outboundServiceName("egress-a"), "ns", "a", false)
 		result <- pod
 	}()
 	select {
@@ -4198,7 +4220,7 @@ func TestEgressMemberPod_ReadsOtherPodsWithoutTheLock(t *testing.T) {
 	dt.pendingPods[outboundServiceName("egress-a")] = []PendingPodUpdate{{PodKey: "ns/b"}}
 	result := make(chan *v1.Pod, 1)
 	go func() {
-		pod, _ := dt.egressMemberPod(context.Background(), outboundServiceName("egress-a"), "ns", "gone")
+		pod, _ := dt.egressMemberPod(context.Background(), outboundServiceName("egress-a"), "ns", "gone", false)
 		result <- pod
 	}()
 
@@ -4591,6 +4613,7 @@ func TestServiceUpdaterDeleteOutboundService_BYONATGateway(t *testing.T) {
 		clearErr      error
 
 		referenceCleared bool
+		unboundState     armnetwork.ProvisioningState
 		noRegistration   bool
 		sharedWith       string
 		wantNATCleared   bool
@@ -4605,6 +4628,13 @@ func TestServiceUpdaterDeleteOutboundService_BYONATGateway(t *testing.T) {
 			wantWrites: []string{"clear the reference"}},
 		{name: "a retry after the registration's reference was cleared still unlinks the gateway", linkedTo: serviceGatewayID, referenceCleared: true,
 			wantNATCleared: true, wantUnregister: true, wantSuccess: true, wantWrites: []string{"unlink", "unregister"}},
+		{name: "unbound failed gateway still linked here", unboundState: armnetwork.ProvisioningStateFailed, linkedTo: serviceGatewayID,
+			wantNATCleared: true, wantUnregister: true, wantSuccess: true, wantWrites: []string{"unlink", "unregister"}},
+		{name: "unbound failed gateway without backlink", unboundState: armnetwork.ProvisioningStateFailed,
+			wantUnregister: true, wantSuccess: true, wantWrites: []string{"unregister"}},
+		{name: "unbound canceled gateway without backlink", unboundState: armnetwork.ProvisioningStateCanceled,
+			wantUnregister: true, wantSuccess: true, wantWrites: []string{"unregister"}},
+		{name: "unbound updating gateway without backlink", unboundState: armnetwork.ProvisioningStateUpdating},
 		{name: "gateway linked elsewhere is left alone", linkedTo: "/subscriptions/sub/resourceGroups/x/providers/Microsoft.Network/serviceGateways/other",
 			wantUnregister: true, wantSuccess: true},
 		{name: "gateway already gone", natGetErr: notFoundError(), wantUnregister: true, wantSuccess: true,
@@ -4643,7 +4673,7 @@ func TestServiceUpdaterDeleteOutboundService_BYONATGateway(t *testing.T) {
 				{Name: ptr.To(strings.ToUpper(serviceName)), Properties: &armnetwork.ServiceGatewayServicePropertiesFormat{
 					ServiceType: ptr.To(armnetwork.ServiceTypeOutbound), PublicNatGatewayID: ptr.To(byoNATGatewayARMID(egressIdentity))}},
 			}
-			if tc.referenceCleared {
+			if tc.referenceCleared || tc.unboundState != "" {
 				services[1].Properties.PublicNatGatewayID = nil
 			}
 			if tc.noRegistration {
@@ -4660,6 +4690,12 @@ func TestServiceUpdaterDeleteOutboundService_BYONATGateway(t *testing.T) {
 			if tc.natGetErr == nil {
 				natGateway = byoNATGateway(egressIdentity)
 				natGateway.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(tc.linkedTo)}
+				if tc.unboundState != "" {
+					natGateway.Properties.ProvisioningState = ptr.To(tc.unboundState)
+					if tc.linkedTo == "" {
+						natGateway.Properties.ServiceGateway = nil
+					}
+				}
 				if tc.noETag {
 					natGateway.Etag = nil
 				}
@@ -4678,6 +4714,9 @@ func TestServiceUpdaterDeleteOutboundService_BYONATGateway(t *testing.T) {
 					cleared = true
 					writes = append(writes, "unlink")
 					want := byoNATGateway(egressIdentity)
+					if tc.unboundState != "" {
+						want.Properties.ProvisioningState = ptr.To(tc.unboundState)
+					}
 					want.Properties.ServiceGateway = azcore.NullValue[*armnetwork.SubResource]()
 					assert.Equal(t, *want, n, "only the link may change on the owner's NAT Gateway")
 					return &n, tc.linkErr
@@ -4704,6 +4743,9 @@ func TestServiceUpdaterDeleteOutboundService_BYONATGateway(t *testing.T) {
 
 			dt := newOutboundDiffTracker(serviceName, m, fake.NewSimpleClientset())
 			dt.config = testConfig()
+			if tc.unboundState != "" {
+				dt.NRPResources.unboundNATGateways = utilsets.NewString(serviceName)
+			}
 			if tc.noRegistration {
 				dt.NRPResources.NATGateways.Delete(serviceName)
 			}
@@ -4894,6 +4936,8 @@ func TestServiceUpdaterDeleteOutboundService_KeepsNATGatewayNotOwnedByIdentity(t
 	ownAddressesOnly := &armnetwork.NatGateway{Name: ptr.To(serviceName), Properties: &armnetwork.NatGatewayPropertiesFormat{PublicIPAddresses: []*armnetwork.SubResource{
 		{ID: ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/" + PublicIPName(serviceName))}}}}
 	tagged := &armnetwork.NatGateway{Name: ptr.To(serviceName), Tags: managedResourceTags(), Properties: &armnetwork.NatGatewayPropertiesFormat{}}
+	otherSGW := managedNATGateway(serviceName)
+	otherSGW.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/serviceGateways/other")}
 	// An RP-prelinked gateway is not controller-owned.
 	foreign := &armnetwork.NatGateway{Name: ptr.To(serviceName), Properties: &armnetwork.NatGatewayPropertiesFormat{
 		ServiceGateway: &armnetwork.SubResource{ID: ptr.To("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/serviceGateways/sgw")}}}
@@ -4913,6 +4957,7 @@ func TestServiceUpdaterDeleteOutboundService_KeepsNATGatewayNotOwnedByIdentity(t
 	}{
 		{name: "untagged with only its own <name>-pip, as created before tagging", gateway: ownAddressesOnly},
 		{name: "tagged as ours but used by the default outbound service", services: usedByDefault, gateway: tagged},
+		{name: "linked to a different Service Gateway", gateway: otherSGW},
 		{name: "tagged as ours but its users unreadable: retried, nothing deleted", gateway: tagged, servicesErr: errors.New("NRP unavailable"), wantRetry: true},
 		{name: "created after start-up by someone else", gateway: foreign},
 		{name: "recorded at start-up as not ours, creation rejected: live ownership keeps the gateway", unmanaged: true, rejected: true, gateway: userModified},
@@ -4961,7 +5006,7 @@ func TestServiceUpdaterDeleteOutboundService_KeepsNATGatewayNotOwnedByIdentity(t
 
 func TestServiceUpdaterDeleteOutboundService_DeletesItsOwnNATGateway(t *testing.T) {
 	serviceName := outboundServiceName("managed-egress")
-	own := &armnetwork.NatGateway{Name: ptr.To(serviceName), Tags: managedResourceTags(), Properties: &armnetwork.NatGatewayPropertiesFormat{}}
+	own := managedNATGateway(serviceName)
 	for _, tc := range []struct {
 		name          string
 		services      []*armnetwork.ServiceGatewayService
