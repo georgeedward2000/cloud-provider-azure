@@ -262,15 +262,19 @@ const (
 	PodLabelServiceEgressGateway = "kubernetes.azure.com/service-egress-gateway"
 	// PodAnnotationServiceEgressGatewayResourceGroup specifies the BYO NAT Gateway's resource group.
 	// The NAT Gateway name is the normalized value of PodLabelServiceEgressGateway.
-	PodAnnotationServiceEgressGatewayResourceGroup = "kubernetes.azure.com/service-egress-gateway-resource-group"
-	PodAnnotationServiceEgressGatewayIdleTimeout   = "kubernetes.azure.com/service-egress-gateway-idle-timeout"
-	ServiceEgressGatewayIdleTimeoutDefaultMinutes  = int32(4)
-	ServiceEgressGatewayIdleTimeoutMinMinutes      = int32(4)
-	ServiceEgressGatewayIdleTimeoutMaxMinutes      = int32(120)
-	ServiceEgressGatewayReasonInvalidConfig        = "InvalidEgressConfig"
-	ServiceEgressGatewayReasonConfigConflict       = "EgressConfigConflict"
-	ServiceEgressGatewayReasonConfigApplied        = "EgressConfigApplied"
-	ServiceEgressGatewayReasonConfigRetrying       = "EgressConfigRetrying"
+	PodAnnotationServiceEgressGatewayResourceGroup     = "kubernetes.azure.com/service-egress-gateway-resource-group"
+	PodAnnotationServiceEgressGatewayIdleTimeout       = "kubernetes.azure.com/service-egress-gateway-idle-timeout"
+	PodAnnotationServiceEgressGatewayPublicIPCount     = "kubernetes.azure.com/service-egress-gateway-public-ip-count"
+	PodAnnotationServiceEgressGatewayPublicIPCountIPv6 = "kubernetes.azure.com/service-egress-gateway-public-ip-count-ipv6"
+	ServiceEgressGatewayPublicIPCountMax               = 16
+	ServiceEgressGatewayIdleTimeoutDefaultMinutes      = int32(4)
+	ServiceEgressGatewayIdleTimeoutMinMinutes          = int32(4)
+	ServiceEgressGatewayIdleTimeoutMaxMinutes          = int32(120)
+	ServiceEgressGatewayReasonInvalidConfig            = "InvalidEgressConfig"
+	ServiceEgressGatewayReasonConfigConflict           = "EgressConfigConflict"
+	ServiceEgressGatewayReasonConfigApplied            = "EgressConfigApplied"
+	ServiceEgressGatewayReasonConfigRetrying           = "EgressConfigRetrying"
+	ServiceEgressGatewayReasonPublicIPRetained         = "EgressPublicIPRetained"
 
 	// ServiceGatewayManagedTagKey identifies CCM-managed Azure resources.
 	ServiceGatewayManagedTagKey      = "k8s-azure-ccm-managed"

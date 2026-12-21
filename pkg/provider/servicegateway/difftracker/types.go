@@ -132,8 +132,7 @@ type OutboundConfig struct {
 	// IPFamilies holds the address families this NAT Gateway must provide a public path for
 	// ("IPv4"/"IPv6"), decided once when the service is created. Empty means IPv4 only.
 	//
-	// Idle-timeout reconciliation does not change these families. They are derived from the
-	// cluster at creation rather than its first pod, which may be single-stack.
+	// New gateways follow the cluster, not the first pod. Resizing preserves served families.
 	IPFamilies []string
 }
 
@@ -303,6 +302,7 @@ type NRPState struct {
 	NATGateways *utilsets.IgnoreCaseSet
 	// Startup snapshot with lowercase identities; live cleanup uses byoNATGateways.
 	OutboundNATGatewayIDs map[string]string
+	managedNATFamilies    map[string][]string
 	// Startup orphan-sweep exclusions; normal reconciliation rechecks ownership.
 	UnmanagedNATGateways *utilsets.IgnoreCaseSet
 	// ReservedOutboundServices contains RP-owned default ServiceGateway names.
@@ -367,7 +367,15 @@ type ServiceOperationState struct {
 	// Deletion or a spec change can reset RetryCount before a create or update reports its retries.
 	InFlightRetryCount int
 	// EgressConfigDirty requests another informer-backed reconciliation after the current operation.
-	EgressConfigDirty bool
+	EgressConfigDirty     bool
+	egressRevision        uint32
+	egressIPs             egressIPSlots
+	waitForEgressVotes    bool
+	waitForEgressSelector bool // A new pod signal during selection or its retry delay cancels the wait.
+	egressIPCleanupOnly   bool
+	egressFamiliesPending bool
+	// A managed registration returned an error but may already be live.
+	registrationPending bool
 	// LastAppliedConfig is the configuration last successfully applied to Azure.
 	// Used by UpdateService to short-circuit no-op updates.
 	LastAppliedConfig *ServiceConfig
@@ -477,6 +485,8 @@ type DiffTracker struct {
 	egressPodInformer cache.SharedIndexInformer
 	egressVotes       egressConfigVotes
 	egressVotesReady  bool
+	// Active only during final authorization; the index runs under the store lock, not mu.
+	egressWriteChecks sync.Map // gateway name -> struct{}
 
 	// eventRecorder emits Service Gateway pod events; set post-init before the egress informer starts.
 	eventRecorder record.EventRecorder

@@ -96,13 +96,6 @@ func (s *ServiceUpdater) resolveBYONATGateway(ctx context.Context, identity, pod
 		resourceGroup = strings.TrimSpace(resourceGroup)
 	}
 	if !explicitBYO {
-		_, canManage, err := dt.clusterNATGatewayState(ctx, identity)
-		if err != nil {
-			return nil, pod, err
-		}
-		if !canManage {
-			return reject(errNATGatewayNotOwned)
-		}
 		return nil, pod, nil
 	}
 	if problem := validateBYONATGatewayResourceGroup(resourceGroup, dt.config); problem != "" {
@@ -155,9 +148,7 @@ func (dt *DiffTracker) readEgressMember(ctx context.Context, identity, namespace
 	if err != nil {
 		return nil, fmt.Errorf("reading pod %s/%s of egress identity %q: %w", namespace, name, identity, err)
 	}
-	if pod.DeletionTimestamp != nil ||
-		(pod.Status.Phase != v1.PodRunning && pod.Status.Phase != v1.PodPending) ||
-		!strings.EqualFold(outboundServiceName(pod.Labels[consts.PodLabelServiceEgressGateway]), identity) {
+	if !strings.EqualFold(podEgressGatewayName(pod), identity) || !eligibleEgressConfigPod(pod) {
 		return nil, nil
 	}
 	return pod, nil
@@ -303,7 +294,7 @@ func (s *ServiceUpdater) cleanupManagedOutboundResources(ctx context.Context, id
 	if exists {
 		return s.deleteManagedOutboundResources(ctx, identity, correlationID)
 	}
-	return s.deleteOwnedOutboundPublicIPs(ctx, identity, correlationID)
+	return s.deleteOwnedOutboundPublicIPs(ctx, identity)
 }
 
 // otherServiceUsing finds another service using the NAT Gateway.
@@ -428,28 +419,6 @@ func (dt *DiffTracker) setBYONATGatewayID(identity, natGatewayID string) bool {
 }
 
 var errNATGatewayNotOwned = errors.New("a NAT Gateway or Service Gateway service of that name in the cluster resource group is not managed by this controller")
-
-// clusterNATGatewayState reports existence and permission to manage the identity.
-// Existing gateways must be CCM-owned and unused by other services.
-// Absence permits creation and cleanup of owned leftover Public IPs.
-func (dt *DiffTracker) clusterNATGatewayState(ctx context.Context, identity string) (exists, canManage bool, err error) {
-	natGateway, exists, err := dt.getNatGateway(ctx, dt.config.ResourceGroup, identity)
-	if err != nil {
-		return false, false, err
-	}
-	if !exists {
-		return false, true, nil
-	}
-	if !ownsNATGateway(natGateway) {
-		return true, false, nil
-	}
-	natGatewayID := fmt.Sprintf(consts.NatGatewayIDTemplate, dt.config.networkResourceSubscriptionID(), dt.config.ResourceGroup, identity)
-	user, err := dt.otherServiceUsing(ctx, identity, natGatewayID)
-	if err != nil {
-		return true, false, err
-	}
-	return true, user == "", nil
-}
 
 // isReservedOutboundService checks reserved service identities, not referenced NAT Gateway names.
 func (dt *DiffTracker) isReservedOutboundService(identity string) bool {

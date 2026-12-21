@@ -295,7 +295,7 @@ func (s *ServiceUpdater) processBatch() {
 		// Collect work based on state
 		switch opState.State {
 		case StateNotStarted:
-			if opState.CreationFailedTerminal {
+			if opState.CreationFailedTerminal || opState.waitForEgressVotes {
 				// Parked after a non-retryable creation error; do not re-dispatch.
 				s.mu.Lock()
 				delete(s.activeOps, serviceName)
@@ -307,6 +307,7 @@ func (s *ServiceUpdater) processBatch() {
 			if s.retryGate(serviceName, opState) {
 				continue
 			}
+			opState.waitForEgressSelector = !opState.Config.IsInbound
 			opState.State = StateCreationInProgress
 			opState.InFlightState = StateCreationInProgress
 			opState.InFlightRetryCount = opState.RetryCount
@@ -658,7 +659,6 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 		s.onComplete(serviceName, false, err)
 		return
 	}
-	var servicesDTO ServicesDataDTO
 	var natGatewayID string
 	if byoNATGateway != nil {
 		dt := s.diffTracker
@@ -733,42 +733,18 @@ func (s *ServiceUpdater) createOutboundService(serviceName string, config *Outbo
 			s.onComplete(serviceName, false, fmt.Errorf("failed to link NAT Gateway: %w", err))
 			return
 		}
-		servicesDTO = byoOutboundServicesDTO(serviceName, natGatewayID, dt.config)
-	} else {
-		pipResources, natGatewayResource, managedServicesDTO := buildOutboundServiceResources(serviceName, config, s.diffTracker.config)
-		servicesDTO = managedServicesDTO
-
-		// Create every referenced Public IP before the NAT Gateway.
-		for i := range pipResources {
-			pipResource := pipResources[i]
-			if _, err := s.diffTracker.createOrUpdateManagedPublicIP(ctx, pipResource); err != nil {
-				httpStatus, errCode := extractAzureErrorInfo(err)
-				s.logger.V(4).Info("Could not create Public IP for outbound service", "serviceUID", serviceName, "correlationID", correlationID, "pod", triggeringPodNS+"/"+triggeringPodName, "publicIP", derefString(pipResource.Name), "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-				if isEgressRejected(err) {
-					s.diffTracker.recordEgressEvent(memberPod, v1.EventTypeWarning, egressNATGatewayRejectedReason,
-						fmt.Sprintf("Egress identity %q cannot be used: %v.", serviceName, err))
-				}
-				s.onComplete(serviceName, false, fmt.Errorf("failed to create Public IP: %w", err))
-				return
-			}
-			s.logger.V(5).Info("Created Public IP for outbound service", "serviceUID", serviceName, "publicIP", derefString(pipResource.Name))
-		}
-
-		if err := s.diffTracker.createOrUpdateNatGateway(ctx, s.diffTracker.config.ResourceGroup, natGatewayResource); err != nil {
-			httpStatus, errCode := extractAzureErrorInfo(err)
-			s.logger.V(4).Info("Could not create NAT Gateway for outbound service", "serviceUID", serviceName, "correlationID", correlationID, "pod", triggeringPodNS+"/"+triggeringPodName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-			s.onComplete(serviceName, false, fmt.Errorf("failed to create NAT Gateway: %w", err))
+		err = dt.updateNRPSGWServices(ctx, dt.config.ServiceGatewayResourceName, byoOutboundServicesDTO(serviceName, natGatewayID, dt.config))
+		if err != nil {
+			s.onComplete(serviceName, false, fmt.Errorf("failed to register with ServiceGateway: %w", err))
 			return
 		}
-		s.logger.V(5).Info("Created NAT Gateway for outbound service", "serviceUID", serviceName)
+	} else {
+		if err := s.createManagedEgress(ctx, serviceName, config, memberPod); err != nil {
+			s.onComplete(serviceName, false, err)
+			return
+		}
 	}
 
-	if err := s.diffTracker.updateNRPSGWServices(ctx, s.diffTracker.config.ServiceGatewayResourceName, servicesDTO); err != nil {
-		httpStatus, errCode := extractAzureErrorInfo(err)
-		s.logger.V(4).Info("Could not register outbound service with ServiceGateway", "serviceUID", serviceName, "correlationID", correlationID, "pod", triggeringPodNS+"/"+triggeringPodName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-		s.onComplete(serviceName, false, fmt.Errorf("failed to register with ServiceGateway: %w", err))
-		return
-	}
 	s.logger.V(5).Info("Registered outbound service with ServiceGateway", "serviceUID", serviceName)
 
 	s.diffTracker.UpdateNRPNATGateways(SyncServicesReturnType{
@@ -925,6 +901,16 @@ func (s *ServiceUpdater) deleteOutboundService(serviceName string, correlationID
 	ctx, cancel := context.WithTimeout(s.ctx, getNRPOperationTimeout())
 	defer cancel()
 
+	dt := s.diffTracker
+	dt.mu.Lock()
+	op := dt.pendingServiceOps[serviceName]
+	ipOnly := op != nil && op.egressIPCleanupOnly
+	dt.mu.Unlock()
+	if ipOnly {
+		err := dt.cleanupEgressIPs(ctx, serviceName, dt.egressIPCandidates(serviceName), nil)
+		s.onComplete(serviceName, err == nil, err)
+		return
+	}
 	natGatewayID := s.diffTracker.byoNATGatewayID(serviceName)
 	var canManage bool
 	if natGatewayID != "" {
@@ -1029,23 +1015,15 @@ func (s *ServiceUpdater) deleteManagedOutboundResources(ctx context.Context, ser
 		s.logger.V(5).Info("Deleted NAT Gateway for outbound service", "serviceUID", serviceName)
 	}
 
-	if err := s.deleteOwnedOutboundPublicIPs(ctx, serviceName, correlationID); err != nil {
+	if err := s.deleteOwnedOutboundPublicIPs(ctx, serviceName); err != nil {
 		lastErr = err
 	}
 	return lastErr
 }
 
-func (s *ServiceUpdater) deleteOwnedOutboundPublicIPs(ctx context.Context, serviceName, correlationID string) error {
-	var lastErr error
-	// Also clean up owned PIPs left by a failed managed creation.
-	for _, pipName := range OutboundPublicIPNames(serviceName) {
-		if deleted, err := s.diffTracker.deleteOwnedPublicIP(ctx, pipName); err != nil {
-			httpStatus, errCode := extractAzureErrorInfo(err)
-			s.logger.V(4).Info("Could not delete Public IP for outbound service", "serviceUID", serviceName, "correlationID", correlationID, "publicIP", pipName, "httpStatus", httpStatus, "errorCode", errCode, "err", err)
-			lastErr = fmt.Errorf("failed to delete Public IP: %w", err)
-		} else if deleted {
-			s.logger.V(5).Info("Deleted Public IP for outbound service", "serviceUID", serviceName, "publicIP", pipName)
-		}
-	}
-	return lastErr
+func (s *ServiceUpdater) deleteOwnedOutboundPublicIPs(ctx context.Context, serviceName string) error {
+	slots := s.diffTracker.egressIPCandidates(serviceName)
+	// Older gateways may have no operation record for the original addresses.
+	slots.add(egressIPSlots{1, 1})
+	return s.diffTracker.cleanupEgressIPs(ctx, serviceName, slots, nil)
 }

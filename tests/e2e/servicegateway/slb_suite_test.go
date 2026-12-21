@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -534,6 +535,10 @@ func azurePublicIPAbsentErr(serviceUID string) error {
 
 // azurePublicIPNamedAbsentErr returns nil once the exactly-named Public IP is gone from Azure.
 func azurePublicIPNamedAbsentErr(publicIPName string) error {
+	return azurePublicIPsAbsentErr(func(name string) bool { return strings.EqualFold(name, publicIPName) })
+}
+
+func azurePublicIPsAbsentErr(matches func(string) bool) error {
 	pipOutput, err := runAz("network", "public-ip", "list",
 		"--resource-group", resourceGroupName,
 		"--output", "json")
@@ -546,8 +551,8 @@ func azurePublicIPNamedAbsentErr(publicIPName string) error {
 		return fmt.Errorf("failed to parse Public IPs response: %w", err)
 	}
 	for i := range publicIPs {
-		if publicIPs[i].Name == publicIPName {
-			return fmt.Errorf("public IP %s exists for a service that should not have been provisioned", publicIPName)
+		if matches(publicIPs[i].Name) {
+			return fmt.Errorf("public IP %s exists for a service that should not have been provisioned", publicIPs[i].Name)
 		}
 	}
 	return nil
@@ -610,13 +615,9 @@ func azureEgressResourcesAbsentErr(egressName string) error {
 	if !strings.Contains(text, "not found") && !strings.Contains(text, "NotFound") {
 		return fmt.Errorf("could not determine whether NAT Gateway %s was deleted: %s", egressName, text)
 	}
-	if err := azurePublicIPNamedAbsentErr(PublicIPNameForEgress(egressName)); err != nil {
-		return err
-	}
-	// A dual-stack cluster also gets an IPv6 address, named "<name>-pip-v6". It is provisioned by
-	// the same create and removed by the same delete, so a teardown that misses it leaks a second
-	// billable address per egress identity.
-	return azurePublicIPNamedAbsentErr(PublicIPNameForEgress(egressName) + "-v6")
+	return azurePublicIPsAbsentErr(func(name string) bool {
+		return strings.EqualFold(egressPublicIPOwner(name), outboundServiceName(egressName))
+	})
 }
 
 // verifyAzureResources verifies Public IP, Load Balancer, and Service Gateway for a given service
@@ -1508,19 +1509,21 @@ func eventuallyAzureCleanup(timeout time.Duration) {
 		if err := addressLocationsCleanupErr(); err != nil {
 			return err
 		}
-		return egressIPv6PublicIPsCleanedUpErr()
+		return egressPublicIPsCleanedUpErr()
 	}, timeout, defaultPollInterval).Should(Succeed(),
 		"Service Gateway, address locations and egress Public IPs should be free of test resources after cleanup")
 }
 
-// egressIPv6PublicIPsCleanedUpErr requires test egress Public IP cleanup, retaining the default gateway's PIP.
-//
-// A marked "-natgw-pip-v6" belongs to a managed dual-stack egress NAT Gateway, so
-// any survivor is a leak. This is a global check like serviceGatewayCleanupErr: the other cleanup
-// assertions only read the ServiceGateway registration, which says nothing about ARM, so without
-// this a CCM that deregisters an egress identity but never deletes its IPv6 address passes every
-// egress spec while leaking a billable Public IP per identity.
-func egressIPv6PublicIPsCleanedUpErr() error {
+var egressPublicIPPattern = regexp.MustCompile(`(?i)^(.+-natgw)-pip(?:-v6)?(?:-(?:[2-9]|1[0-6]))?$`)
+
+func egressPublicIPOwner(name string) string {
+	if match := egressPublicIPPattern.FindStringSubmatch(name); match != nil {
+		return match[1]
+	}
+	return ""
+}
+
+func egressPublicIPsCleanedUpErr() error {
 	pipOutput, err := runAz("network", "public-ip", "list",
 		"--resource-group", resourceGroupName,
 		"--output", "json")
@@ -1534,14 +1537,14 @@ func egressIPv6PublicIPsCleanedUpErr() error {
 	}
 	leaked := []string{}
 	for i := range publicIPs {
+		owner := egressPublicIPOwner(publicIPs[i].Name)
 		if publicIPs[i].Tags[consts.ServiceGatewayManagedTagKey] == consts.ServiceGatewayManagedTagValue &&
-			strings.HasSuffix(strings.ToLower(publicIPs[i].Name), "-natgw-pip-v6") &&
-			!strings.EqualFold(publicIPs[i].Name, "default-natgw-pip-v6") {
+			owner != "" && !strings.EqualFold(owner, "default-natgw") {
 			leaked = append(leaked, publicIPs[i].Name)
 		}
 	}
 	if len(leaked) > 0 {
-		return fmt.Errorf("IPv6 egress Public IPs still exist after cleanup (leaked): %v", leaked)
+		return fmt.Errorf("egress Public IPs still exist after cleanup (leaked): %v", leaked)
 	}
 	return nil
 }
@@ -1560,6 +1563,9 @@ func TestEgressIPv6PublicIPsCleanup(t *testing.T) {
 		{"empty", nil, ""},
 		{"default IPv6 is retained", []AzurePublicIP{managed("default-natgw-pip-v6")}, ""},
 		{"default name case", []AzurePublicIP{managed("DEFAULT-NATGW-pip-v6")}, ""},
+		{"numbered IPv4", []AzurePublicIP{managed("pay-natgw-pip-2")}, "pay-natgw-pip-2"},
+		{"numbered IPv6", []AzurePublicIP{managed("pay-natgw-pip-v6-16")}, "pay-natgw-pip-v6-16"},
+		{"other names", []AzurePublicIP{managed("pay-lb-pip-2"), managed("pay-natgw-pip-02"), managed("pay-natgw-pip-17")}, ""},
 		{"test leak beside default", []AzurePublicIP{managed("default-natgw-pip-v6"), managed("test-egress-natgw-pip-v6")}, "test-egress-natgw-pip-v6"},
 		{"similar prefix is not reserved", []AzurePublicIP{managed("default-natgw-other-natgw-pip-v6")}, "default-natgw-other-natgw-pip-v6"},
 		{"managed name case", []AzurePublicIP{managed("TEST-EGRESS-NATGW-PIP-V6")}, "TEST-EGRESS-NATGW-PIP-V6"},
@@ -1577,7 +1583,7 @@ func TestEgressIPv6PublicIPsCleanup(t *testing.T) {
 			// #nosec G306 -- owner-only executable Azure CLI fixture.
 			g.Expect(os.WriteFile(filepath.Join(directory, "az"), []byte(script), 0o700)).To(Succeed())
 			t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
-			err = egressIPv6PublicIPsCleanedUpErr()
+			err = egressPublicIPsCleanedUpErr()
 			if tt.leak == "" {
 				g.Expect(err).NotTo(HaveOccurred())
 			} else {

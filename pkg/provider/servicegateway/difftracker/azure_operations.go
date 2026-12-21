@@ -108,13 +108,17 @@ func (dt *DiffTracker) createOrUpdateManagedPublicIP(ctx context.Context, pip ar
 
 // deletePublicIP deletes a public IP address. The caller must establish ownership first.
 func (dt *DiffTracker) deletePublicIP(ctx context.Context, pipResourceGroup string, pipName string) error {
+	_, err := errutils.CheckResourceExistsFromAzcoreError(dt.requestPublicIPDeletion(ctx, pipResourceGroup, pipName))
+	return err
+}
+
+func (dt *DiffTracker) requestPublicIPDeletion(ctx context.Context, pipResourceGroup string, pipName string) error {
 	if pipName == "" {
 		return fmt.Errorf("deletePublicIP: pipName is empty")
 	}
 	dt.logger.V(2).Info("Deleting public IP", "pip", pipName, "resourceGroup", pipResourceGroup)
 
-	err := dt.networkClientFactory.GetPublicIPAddressClient().Delete(ctx, pipResourceGroup, pipName)
-	if _, err := errutils.CheckResourceExistsFromAzcoreError(err); err != nil {
+	if err := dt.networkClientFactory.GetPublicIPAddressClient().Delete(ctx, pipResourceGroup, pipName); err != nil {
 		return fmt.Errorf("deleting public IP %q: %w", pipName, err)
 	}
 
@@ -274,7 +278,9 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 	if !exists {
 		return false, true, nil
 	}
-	if managed && !ownsNATGateway(natGateway) {
+	linked := natGatewayServiceGatewayID(natGateway)
+	linkedHere := linked != "" && strings.EqualFold(linked, dt.config.ServiceGatewayResourceID())
+	if managed && (!ownsNATGateway(natGateway) || (linked != "" && !linkedHere)) {
 		return true, false, nil
 	}
 
@@ -291,6 +297,16 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 	if otherServiceName := otherServiceUsingNATGateway(services, serviceName, natGatewayID); otherServiceName != "" {
 		dt.logger.V(2).Info("Skipped unlinking NAT Gateway because another service uses it", "natGateway", natGatewayName, "service", otherServiceName)
 		return exists, false, nil
+	}
+	if managed {
+		if natGateway.Properties == nil || (natGateway.Properties.ServiceGateway != nil && linked == "") {
+			return exists, false, fmt.Errorf("NAT Gateway %q has incomplete Service Gateway link information", natGatewayID)
+		}
+		slots, _, err := dt.config.egressAttachments(serviceName, natGateway.Properties)
+		if err != nil {
+			return exists, false, err
+		}
+		dt.rememberEgressIPs(serviceName, slots)
 	}
 	canManage = true
 
@@ -326,7 +342,7 @@ func (dt *DiffTracker) unlinkNatGateway(ctx context.Context, serviceGatewayName,
 	if !managed && natGateway.Properties == nil {
 		return true, false, fmt.Errorf("NAT Gateway %q was read without its properties; link state is unknown", natGatewayID)
 	}
-	if linked := natGatewayServiceGatewayID(natGateway); linked != "" && strings.EqualFold(linked, dt.config.ServiceGatewayResourceID()) {
+	if linkedHere {
 		updateCtx := ctx
 		if !managed {
 			updateCtx, err = withNATGatewayETag(ctx, fmt.Sprintf("BYO NAT Gateway %q", natGatewayName), natGateway.Etag)

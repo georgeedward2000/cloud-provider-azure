@@ -79,12 +79,21 @@ func podFromDeleteObj(obj interface{}) (*v1.Pod, bool) {
 
 const egressGatewayIndex = "egressGateway"
 
-func egressGatewayIndexFunc(obj any) ([]string, error) {
+// Index runs this query and collects matching pods under one store read lock.
+// It must not take the tracker lock or call back into the store.
+type egressWriteCheck func() string
+
+func (dt *DiffTracker) egressGatewayIndexFunc(obj any) ([]string, error) {
+	if check, ok := obj.(egressWriteCheck); ok {
+		return []string{check()}, nil
+	}
 	pod, _ := obj.(*v1.Pod)
 	name := podEgressGatewayName(pod)
 	if name == "" {
 		return nil, nil
 	}
+	// Invalidate before the callback. client-go indexes both old and new objects.
+	dt.egressWriteChecks.Delete(name)
 	return []string{name}, nil
 }
 
@@ -112,7 +121,7 @@ func (dt *DiffTracker) SetUpPodInformer(stopCh <-chan struct{}) error {
 	)
 
 	podInformer := podInformerFactory.Core().V1().Pods().Informer()
-	if err := podInformer.AddIndexers(cache.Indexers{egressGatewayIndex: egressGatewayIndexFunc}); err != nil {
+	if err := podInformer.AddIndexers(cache.Indexers{egressGatewayIndex: dt.egressGatewayIndexFunc}); err != nil {
 		return fmt.Errorf("setUpPodInformerForEgress: index pods by egress gateway: %w", err)
 	}
 	registration, err := podInformer.AddEventHandler(
@@ -125,7 +134,9 @@ func (dt *DiffTracker) SetUpPodInformer(stopCh <-chan struct{}) error {
 			UpdateFunc: func(oldObj, newObj interface{}) {
 				oldPod := oldObj.(*v1.Pod)
 				newPod := newObj.(*v1.Pod)
-				dt.observeEgressConfigPod(newPod, oldPod.ResourceVersion == newPod.ResourceVersion)
+				oldRG, hadSelector := oldPod.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup]
+				newRG, hasSelector := newPod.Annotations[consts.PodAnnotationServiceEgressGatewayResourceGroup]
+				dt.observeEgressConfigPod(newPod, oldPod.ResourceVersion == newPod.ResourceVersion || hadSelector != hasSelector || oldRG != newRG)
 				dt.reconcileEgressPodUpdate(oldPod, newPod)
 			},
 			DeleteFunc: func(obj interface{}) {
@@ -161,10 +172,7 @@ func (dt *DiffTracker) SetUpPodInformer(stopCh <-chan struct{}) error {
 		}
 		dt.mu.Lock()
 		defer dt.mu.Unlock()
-		dt.egressVotesReady = true
-		for identity := range dt.egressVotes.byIdentity {
-			dt.queueEgressConfigLocked(identity)
-		}
+		dt.finishEgressVoteSyncLocked()
 	}()
 	klog.V(2).Infof("setUpPodInformerForEgress: Pod informer successfully initialized and synced")
 	// A label removed between the startup sweep and the informer's initial list produces no event.
@@ -175,6 +183,33 @@ func (dt *DiffTracker) SetUpPodInformer(stopCh <-chan struct{}) error {
 
 // reconcileEgressPodUpdate drains departing identities before registration. Same-service moves
 // retain the gateway; identity changes retain old cleanup work without stripping the live Pod.
+// A pod removed between the startup list and the initial informer list has no delete callback.
+func (dt *DiffTracker) finishEgressVoteSyncLocked() {
+	dt.egressVotesReady = true
+	for location, node := range dt.K8sResources.Nodes {
+		for address, pod := range node.Pods {
+			name := pod.PublicOutboundIdentity
+			op := dt.pendingServiceOps[name]
+			if op == nil || !op.waitForEgressVotes || pod.OutboundPodKey == "" {
+				continue
+			}
+			vote := dt.egressVotes.byPod[pod.OutboundPodKey]
+			if vote.Identity == name && string(vote.UID) == pod.OutboundPodUID {
+				continue
+			}
+			dt.deletePodLocked(name, location, []string{address}, "", "", pod.OutboundPodUID, true, true)
+		}
+	}
+	for name, op := range dt.pendingServiceOps {
+		if op.waitForEgressVotes && op.State == StateNotStarted && dt.egressVotes.byIdentity[name] == nil {
+			dt.handleEmptyOutboundServiceLocked(name)
+		}
+	}
+	for name := range dt.egressVotes.byIdentity {
+		dt.queueEgressConfigLocked(name)
+	}
+}
+
 func (dt *DiffTracker) reconcileEgressPodUpdate(oldPod, newPod *v1.Pod) {
 	needsRemove, needsAdd, releaseUnlabelledFinalizer, reason := egressPodUpdateActions(oldPod, newPod)
 	if !needsRemove && !needsAdd && !releaseUnlabelledFinalizer {
@@ -195,8 +230,21 @@ func (dt *DiffTracker) reconcileEgressPodUpdate(oldPod, newPod *v1.Pod) {
 			return
 		}
 		defer unlock()
-		dt.podInformerDrainForReplaceGuarded(oldPod, newPod)
+		drained := dt.podInformerDrainForReplaceGuarded(oldPod, newPod)
 		dt.podInformerRegisterPodGuarded(ctx, newPod)
+		if drained != nil {
+			// The live lookup can reject the replacement or race completion of its creation.
+			dt.mu.Lock()
+			defer dt.mu.Unlock()
+			name := drained.ServiceName
+			if dt.pendingServiceOps[name] == drained && len(dt.pendingPods[name]) == 0 {
+				if drained.State == StateCreated || drained.State == StateUpdateInProgress {
+					dt.queuePodServiceCleanupLocked(name)
+				} else {
+					dt.handleEmptyOutboundServiceLocked(name)
+				}
+			}
+		}
 		return
 	}
 	if needsRemove {
@@ -572,16 +620,17 @@ func (dt *DiffTracker) podInformerDrainForReplace(oldPod, newPod *v1.Pod) {
 	dt.podInformerDrainForReplaceGuarded(oldPod, newPod)
 }
 
-func (dt *DiffTracker) podInformerDrainForReplaceGuarded(oldPod, newPod *v1.Pod) {
+// Return the operation whose last buffered address needs a membership check after readmission.
+func (dt *DiffTracker) podInformerDrainForReplaceGuarded(oldPod, newPod *v1.Pod) *ServiceOperationState {
 	if oldPod.Labels == nil || oldPod.Labels[consts.PodLabelServiceEgressGateway] == "" {
-		return
+		return nil
 	}
 
 	oldEgress := outboundServiceName(oldPod.Labels[consts.PodLabelServiceEgressGateway])
 	podKey := fmt.Sprintf("%s/%s", oldPod.Namespace, oldPod.Name)
 	oldAddrs := PodEgressAddresses(oldPod)
 	if oldPod.Status.HostIP == "" || len(oldAddrs) == 0 {
-		return
+		return nil
 	}
 
 	var newEgress string
@@ -608,7 +657,7 @@ func (dt *DiffTracker) podInformerDrainForReplaceGuarded(oldPod, newPod *v1.Pod)
 		}
 	}
 	if len(toDrain) == 0 {
-		return
+		return nil
 	}
 
 	klog.V(2).Infof("podInformerDrainForReplace: draining egress %s addresses %v for live re-registration of pod %s (HostIP=%s)",
@@ -621,6 +670,7 @@ func (dt *DiffTracker) podInformerDrainForReplaceGuarded(oldPod, newPod *v1.Pod)
 	}
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
+	hadBuffered := len(dt.pendingPods[oldEgress]) > 0
 	for _, address := range toDrain {
 		location, exact := NodeLocationForAddress(oldLocs, address)
 		if !exact {
@@ -628,4 +678,8 @@ func (dt *DiffTracker) podInformerDrainForReplaceGuarded(oldPod, newPod *v1.Pod)
 		}
 		dt.deletePodLocked(oldEgress, location, []string{address}, namespace, name, string(oldPod.UID), preserveService, exact)
 	}
+	if preserveService && hadBuffered && len(dt.pendingPods[oldEgress]) == 0 {
+		return dt.pendingServiceOps[oldEgress]
+	}
+	return nil
 }

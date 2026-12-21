@@ -18,6 +18,7 @@ package servicegateway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -30,8 +31,44 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/tests/e2e/utils"
 )
+
+func scaledEgressNATsReady(identities []string, want6 int) error {
+	url := armURL(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/natGateways", subscriptionID, resourceGroupName))
+	states := make(map[string]egressIdleGatewayState, len(identities))
+	for url != "" {
+		out, err := runAz("rest", "--method", "get", "--url", url, "--query", "{Next:nextLink,Items:value[]."+egressGatewayQuery+"}", "-o", "json")
+		if err != nil {
+			return fmt.Errorf("listing managed NAT Gateways: %w", err)
+		}
+		var page struct {
+			Next  string
+			Items []egressIdleGatewayState
+		}
+		if err := json.Unmarshal(out, &page); err != nil {
+			return err
+		}
+		for _, state := range page.Items {
+			state.IPv4 = canonicalEgressPublicIPIDs(state.IPv4)
+			state.IPv6 = canonicalEgressPublicIPIDs(state.IPv6)
+			states[strings.ToLower(state.ID)] = state
+		}
+		url = page.Next
+	}
+	for _, identity := range identities {
+		id := byoNATGatewayARMID(resourceGroupName, outboundServiceName(identity))
+		state, found := states[strings.ToLower(id)]
+		if !found || !strings.EqualFold(state.State, "Succeeded") || state.ETag == "" {
+			return fmt.Errorf("NAT Gateway %s is not ready", id)
+		}
+		if err := managedCountStateErr(state, managedEgressPIPID(identity), 3, want6, 12); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 var _ = Describe("Container Load Balancer Outbound Performance Test", Label(slbTestLabel, "outbound-performance"), func() {
 	basename := "slb-outbound-perf"
@@ -112,8 +149,9 @@ var _ = Describe("Container Load Balancer Outbound Performance Test", Label(slbT
 
 				pod := &v1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      podName,
-						Namespace: ns.Name,
+						Name:        podName,
+						Namespace:   ns.Name,
+						Annotations: map[string]string{consts.PodAnnotationServiceEgressGatewayPublicIPCount: "3", egressIdleTimeoutAnnotation: "12"},
 						Labels: map[string]string{
 							egressLabel: egressName,
 						},
@@ -157,41 +195,68 @@ var _ = Describe("Container Load Balancer Outbound Performance Test", Label(slbT
 		utils.Logf("\n--- PHASE 2: Waiting for %d NAT Gateways in Azure ---", numEgressServices)
 		provisionStart := time.Now()
 
-		provisionedEgress := make(map[string]bool)
-		var provMutex sync.Mutex
-
+		want6 := 0
+		if clusterHasIPv6Node(cs) {
+			want6 = 1
+		}
 		Eventually(func() error {
-			sgResponse, err := queryServiceGatewayServices()
+			sg, err := queryServiceGatewayServices()
 			if err != nil {
-				return fmt.Errorf("query Service Gateway services: %w", err)
+				return err
 			}
-
-			provMutex.Lock()
-			defer provMutex.Unlock()
-			for _, sgSvc := range sgResponse.Value {
-				if sgSvc.Properties.ServiceType == "Outbound" {
-					// Check if this is one of our egress services
-					for _, name := range egressNames {
-						if sgSvc.Name == outboundServiceName(name) {
-							provisionedEgress[name] = true
-							break
-						}
-					}
+			registered := make(map[string]string)
+			for _, svc := range sg.Value {
+				if svc.Properties.ServiceType == "Outbound" {
+					registered[svc.Name] = svc.Properties.PublicNatGatewayID
 				}
 			}
-			count := len(provisionedEgress)
-
-			utils.Logf("  NAT Gateways provisioned: %d/%d", count, numEgressServices)
-			if count < numEgressServices {
-				return fmt.Errorf("NAT Gateways provisioned: %d/%d", count, numEgressServices)
+			for _, name := range egressNames {
+				service := outboundServiceName(name)
+				if !strings.EqualFold(registered[service], byoNATGatewayARMID(resourceGroupName, service)) {
+					return fmt.Errorf("waiting for managed registration of %s", service)
+				}
 			}
-			return nil
+			pods, err := cs.CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{LabelSelector: egressLabel})
+			if err != nil {
+				return err
+			}
+			if len(pods.Items) != numEgressServices {
+				return fmt.Errorf("got %d pods, want %d", len(pods.Items), numEgressServices)
+			}
+			locations, err := queryServiceGatewayAddressLocations()
+			if err != nil {
+				return err
+			}
+			seen := make(map[string]bool, numEgressServices)
+			for _, pod := range pods.Items {
+				name := outboundServiceName(pod.Labels[egressLabel])
+				if seen[name] || registered[name] == "" || pod.DeletionTimestamp != nil ||
+					(pod.Status.Phase != v1.PodRunning && pod.Status.Phase != v1.PodPending) {
+					return fmt.Errorf("expected one active pod for %s", name)
+				}
+				seen[name] = true
+				want, err := egressPodIPSet([]v1.Pod{pod})
+				if err != nil {
+					return fmt.Errorf("reading addresses for %s: %w", name, err)
+				}
+				if len(want) == 0 {
+					return fmt.Errorf("no eligible addresses for %s", name)
+				}
+				got, err := registeredAddressesIn(locations.Value, name)
+				if err != nil {
+					return err
+				}
+				if err := registeredAddressSetsMatchErr(name, got, want); err != nil {
+					return err
+				}
+			}
+			return scaledEgressNATsReady(egressNames, want6)
 		}, 30*time.Minute, 10*time.Second).Should(Succeed(),
 			"all NAT Gateways should be provisioned in Azure")
 
 		totalCreateDuration := time.Since(createStart)
 		azureProvisionDuration := time.Since(provisionStart)
-		utils.Logf("✓ ALL %d NAT GATEWAYS PROVISIONED", len(provisionedEgress))
+		utils.Logf("✓ ALL %d NAT GATEWAYS PROVISIONED", numEgressServices)
 		utils.Logf("  Total creation time: %v", totalCreateDuration)
 		utils.Logf("  Azure provisioning time: %v", azureProvisionDuration)
 
@@ -336,8 +401,9 @@ var _ = Describe("Container Load Balancer Outbound Performance Test", Label(slbT
 
 				pod := &v1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      podName,
-						Namespace: ns.Name,
+						Name:        podName,
+						Namespace:   ns.Name,
+						Annotations: map[string]string{consts.PodAnnotationServiceEgressGatewayPublicIPCount: "3", egressIdleTimeoutAnnotation: "12"},
 						Labels: map[string]string{
 							egressLabel: egressName,
 						},
@@ -382,32 +448,25 @@ var _ = Describe("Container Load Balancer Outbound Performance Test", Label(slbT
 		utils.Logf("\n--- PHASE 2: Waiting for NAT Gateway and address registration ---")
 		provisionStart := time.Now()
 
-		var natGatewayReady bool
+		want6 := 0
+		if clusterHasIPv6Node(cs) {
+			want6 = 1
+		}
 		var addressCount int
-
 		Eventually(func() error {
 			if err := egressPodsRegisteredErr(cs, ns.Name, egressName, numPods); err != nil {
 				return err
 			}
-			sgResponse, err := queryServiceGatewayServices()
-			if err != nil {
-				return fmt.Errorf("query Service Gateway services: %w", err)
-			}
-			natGatewayReady = false
-			for _, sgSvc := range sgResponse.Value {
-				if sgSvc.Name == outboundServiceName(egressName) && sgSvc.Properties.ServiceType == "Outbound" {
-					natGatewayReady = true
-					break
-				}
-			}
-			count, err := countRegisteredEndpoints(outboundServiceName(egressName))
+			id := byoNATGatewayARMID(resourceGroupName, outboundServiceName(egressName))
+			state, err := readRegisteredEgressGateway(cs, ns.Name, egressName, id)
 			if err != nil {
 				return err
 			}
-			addressCount = count
-
-			utils.Logf("  NAT Gateway: %v, Addresses registered: %d", natGatewayReady, addressCount)
-			return nil
+			if err := managedCountStateErr(state, managedEgressPIPID(egressName), 3, want6, 12); err != nil {
+				return err
+			}
+			addressCount, err = countRegisteredEndpoints(outboundServiceName(egressName))
+			return err
 		}, 10*time.Minute, 10*time.Second).Should(Succeed(),
 			"NAT Gateway and pod addresses should be registered")
 

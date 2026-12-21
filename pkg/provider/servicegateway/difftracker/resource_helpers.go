@@ -19,6 +19,7 @@ package difftracker
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -36,9 +37,7 @@ const (
 	publicIPNameSuffixV6  = "-pip-v6"
 	publicIPNameMaxLength = 80
 
-	// maxEgressIdentityLength is the longest egress identity that still leaves room for the longest
-	// Public IP suffix within Azure's resource-name limit. Kubernetes caps a label value at 63, so
-	// this bound is not reachable through the pod label in practice.
+	// Keep existing first-IP names valid. A 63-byte pod label also leaves room for "-16".
 	maxEgressIdentityLength = publicIPNameMaxLength - len(consts.ServiceGatewayOutboundNameSuffix) - len(publicIPNameSuffixV6)
 )
 
@@ -116,31 +115,62 @@ func derefString(s *string) string {
 	return *s
 }
 
-// OutboundPublicIPNames returns every Public IP name an outbound identity can own. Teardown must
-// attempt both: the config that chose the families is not available at delete time, and deleting an
-// address that was never created is a 404, which deletePublicIP already treats as success.
+// OutboundPublicIPNames returns the two original names, including when the families are unknown.
 func OutboundPublicIPNames(identity string) []string {
 	return []string{PublicIPName(identity), PublicIPNameV6(identity)}
+}
+
+const (
+	egressV4 = iota
+	egressV6
+)
+
+func outboundIPName(serviceName string, family, index int) string {
+	name := PublicIPName(serviceName)
+	if family == egressV6 {
+		name = PublicIPNameV6(serviceName)
+	}
+	if index > 1 {
+		name += "-" + strconv.Itoa(index)
+	}
+	return name
+}
+
+func outboundIPSlot(name string) (serviceName string, family, index int, ok bool) {
+	if len(name) > publicIPNameMaxLength {
+		return "", 0, 0, false
+	}
+	name = strings.ToLower(name)
+	index = 1
+	if split := strings.LastIndexByte(name, '-'); split >= 0 && !strings.HasSuffix(name, publicIPNameSuffix) && !strings.HasSuffix(name, publicIPNameSuffixV6) {
+		suffix := name[split+1:]
+		n, err := strconv.Atoi(suffix)
+		if err != nil || n < 2 || n > consts.ServiceEgressGatewayPublicIPCountMax || suffix != strconv.Itoa(n) {
+			return "", 0, 0, false
+		}
+		index, name = n, name[:split]
+	}
+	if strings.HasSuffix(name, publicIPNameSuffixV6) {
+		family = egressV6
+		serviceName = strings.TrimSuffix(name, publicIPNameSuffixV6)
+	} else if strings.HasSuffix(name, publicIPNameSuffix) {
+		serviceName = strings.TrimSuffix(name, publicIPNameSuffix)
+	}
+	label, kind, valid := serviceIdentity(serviceName)
+	return serviceName, family, index, valid && kind == Outbound && IsValidEgressIdentity(label)
 }
 
 // identityFromPublicIPName extracts the canonical SGW identity from a managed Public IP name.
 // Matching the naming convention alone does not establish CCM ownership.
 func identityFromPublicIPName(pipName string) (identity string, ok bool) {
 	pipName = strings.ToLower(pipName)
-	ipv6 := false
-	switch {
-	case strings.HasSuffix(pipName, publicIPNameSuffixV6):
-		identity, ipv6 = strings.TrimSuffix(pipName, publicIPNameSuffixV6), true
-	case strings.HasSuffix(pipName, publicIPNameSuffix):
-		identity = strings.TrimSuffix(pipName, publicIPNameSuffix)
-	default:
-		return "", false
+	if base, found := strings.CutSuffix(pipName, publicIPNameSuffix); found {
+		if _, kind, valid := serviceIdentity(base); valid && kind == Inbound {
+			return base, true
+		}
 	}
-	_, kind, valid := serviceIdentity(identity)
-	if !valid || (ipv6 && kind != Outbound) {
-		return "", false
-	}
-	return identity, true
+	identity, _, _, ok = outboundIPSlot(pipName)
+	return identity, ok
 }
 
 // DefaultOutboundNATGatewayName is the RP-owned default outbound NAT Gateway. AKS provisions it
@@ -352,20 +382,20 @@ func buildInboundServiceResources(serviceName string, config *InboundConfig, dtC
 	return pip, lb, servicesDTO, nil
 }
 
-// buildOutboundServiceResources constructs the PIP, NAT Gateway, and ServicesDTO for an outbound service
-func buildOutboundServiceResources(serviceName string, config *OutboundConfig, dtConfig Config) (
+func (c Config) managedPublicIPID(name string) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
+		c.networkResourceSubscriptionID(), c.ResourceGroup, name)
+}
+
+func buildOutboundServiceResources(serviceName string, config egressConfig, dtConfig Config) (
 	pips []armnetwork.PublicIPAddress,
 	natGateway armnetwork.NatGateway,
 	servicesDTO ServicesDataDTO,
 ) {
-	pipID := func(name string) string {
-		return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
-			dtConfig.networkResourceSubscriptionID(), dtConfig.ResourceGroup, name)
-	}
 	buildPIP := func(name string, version armnetwork.IPVersion) armnetwork.PublicIPAddress {
 		return armnetwork.PublicIPAddress{
 			Name: to.Ptr(name),
-			ID:   to.Ptr(pipID(name)),
+			ID:   to.Ptr(dtConfig.managedPublicIPID(name)),
 			SKU: &armnetwork.PublicIPAddressSKU{
 				Name: to.Ptr(armnetwork.PublicIPAddressSKUNameStandardV2),
 			},
@@ -378,17 +408,18 @@ func buildOutboundServiceResources(serviceName string, config *OutboundConfig, d
 		}
 	}
 
-	// IPv4 is always provisioned; its name and shape are unchanged so existing NAT Gateways are
-	// untouched. IPv6 is added only when the config asks for it.
-	v4Name := PublicIPName(serviceName)
-	pips = []armnetwork.PublicIPAddress{buildPIP(v4Name, armnetwork.IPVersionIPv4)}
-	v4Refs := []*armnetwork.SubResource{{ID: to.Ptr(pipID(v4Name))}}
-
-	var v6Refs []*armnetwork.SubResource
-	if outboundWantsIPv6(config) {
-		v6Name := PublicIPNameV6(serviceName)
-		pips = append(pips, buildPIP(v6Name, armnetwork.IPVersionIPv6))
-		v6Refs = []*armnetwork.SubResource{{ID: to.Ptr(pipID(v6Name))}}
+	pips = make([]armnetwork.PublicIPAddress, 0, config.IPv4Count+config.IPv6Count)
+	var refs [2][]*armnetwork.SubResource
+	for family, count := range []int{config.IPv4Count, config.IPv6Count} {
+		version := armnetwork.IPVersionIPv4
+		if family == egressV6 {
+			version = armnetwork.IPVersionIPv6
+		}
+		for n := 1; n <= count; n++ {
+			pip := buildPIP(outboundIPName(serviceName, family, n), version)
+			pips = append(pips, pip)
+			refs[family] = append(refs[family], &armnetwork.SubResource{ID: pip.ID})
+		}
 	}
 
 	// Build NAT Gateway
@@ -405,13 +436,17 @@ func buildOutboundServiceResources(serviceName string, config *OutboundConfig, d
 			ServiceGateway: &armnetwork.SubResource{
 				ID: to.Ptr(dtConfig.ServiceGatewayResourceID()),
 			},
-			PublicIPAddresses:   v4Refs,
-			PublicIPAddressesV6: v6Refs,
+			IdleTimeoutInMinutes: to.Ptr(config.IdleTimeoutMinutes),
+			PublicIPAddresses:    refs[egressV4],
+			PublicIPAddressesV6:  refs[egressV6],
 		},
 	}
 
-	// Build ServicesDTO for ServiceGateway registration
-	servicesDTO = MapLoadBalancerAndNATGatewayUpdatesToServicesDataDTO(
+	return pips, natGateway, managedEgressServicesDTO(serviceName, dtConfig)
+}
+
+func managedEgressServicesDTO(serviceName string, dtConfig Config) ServicesDataDTO {
+	return MapLoadBalancerAndNATGatewayUpdatesToServicesDataDTO(
 		SyncServicesReturnType{
 			Additions: nil,
 			Removals:  nil,
@@ -423,8 +458,6 @@ func buildOutboundServiceResources(serviceName string, config *OutboundConfig, d
 		dtConfig.networkResourceSubscriptionID(),
 		dtConfig.ResourceGroup,
 	)
-
-	return pips, natGateway, servicesDTO
 }
 
 func managedResourceTags() map[string]*string {

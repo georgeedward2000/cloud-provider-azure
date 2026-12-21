@@ -296,7 +296,7 @@ func TestOutboundWorkflow(t *testing.T) {
 		ServiceGatewayResourceName: "sgw-789",
 	}
 
-	pips, natGw, servicesDTO := buildOutboundServiceResources(egressName, nil, dtConfig)
+	pips, natGw, servicesDTO := buildOutboundServiceResources(egressName, baseEgressConfig(false), dtConfig)
 	pip := pips[0]
 
 	// Validate PIP

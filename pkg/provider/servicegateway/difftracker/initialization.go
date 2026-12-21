@@ -232,11 +232,12 @@ func InitializeFromCluster(
 		diffTracker.triggerServiceUpdater()
 	}
 
-	// Schedule deletion of orphaned Azure resources via ServiceUpdater.
-	// Orphaned resources are LBs/NATs/PIPs that exist in Azure but NOT in ServiceGateway.
-	// This happens when services are deleted while CCM is down, or from failed operations.
-	// We add them to NRPResources and call DeleteService to use the standard async deletion flow.
 	scheduleOrphanedResourceDeletions(diffTracker, currentLoadBalancersInNRP, currentNATGatewaysInNRP, pipNamesInAzure)
+	// Detached IPs must join the recovered BYO unlink, not start an IP-only deletion.
+	for _, identity := range unregisteredBYO {
+		diffTracker.DeleteService(identity, false, true)
+	}
+	azurePIPs = diffTracker.seedEgressOperations(egressPodList, currentNATGatewaysInNRP, azurePIPs)
 
 	// Trigger initial location sync if needed:
 	// - For deletions: Clear orphaned locations so services can be deleted
@@ -280,12 +281,6 @@ func InitializeFromCluster(
 	diffTracker.mu.Unlock()
 	if err := startInitialization(ctx, diffTracker, serviceFinalizerRetries); err != nil {
 		return nil, err
-	}
-	diffTracker.checkInitializationComplete()
-
-	// Their last-pod entries keep initialization open until all startup work is queued.
-	for _, identity := range unregisteredBYO {
-		diffTracker.DeleteService(identity, false, true)
 	}
 
 	// Rejected additions can leave no work and therefore no completion callback.
@@ -516,7 +511,11 @@ func (dt *DiffTracker) clusterProvidesIPv6Locked() bool {
 // outboundIPFamiliesLocked returns the address families an egress NAT Gateway must serve.
 // Must be called with dt.mu held.
 func (dt *DiffTracker) outboundIPFamiliesLocked() []string {
-	if dt.clusterProvidesIPv6Locked() {
+	return egressFamilies(dt.clusterProvidesIPv6Locked())
+}
+
+func egressFamilies(ipv6 bool) []string {
+	if ipv6 {
 		return []string{string(armnetwork.IPVersionIPv4), string(armnetwork.IPVersionIPv6)}
 	}
 	return []string{string(armnetwork.IPVersionIPv4)}
@@ -1223,13 +1222,21 @@ func fetchAzureNATGateways(
 
 	currentNATs := utilsets.NewString()
 	for _, ng := range ngs {
-		if ng.Name != nil {
+		if ng != nil && ng.Name != nil {
 			currentNATs.Insert(strings.ToLower(*ng.Name))
 			if !ownsNATGateway(ng) {
 				if nrp.UnmanagedNATGateways == nil {
 					nrp.UnmanagedNATGateways = utilsets.NewString()
 				}
 				nrp.UnmanagedNATGateways.Insert(*ng.Name)
+			} else if ng.Properties != nil && ptr.Deref(ng.Properties.ProvisioningState, "") == armnetwork.ProvisioningStateSucceeded &&
+				len(ng.Properties.PublicIPAddresses) != 0 &&
+				strings.EqualFold(natGatewayServiceGatewayID(ng), config.ServiceGatewayResourceID()) &&
+				strings.EqualFold(derefString(ng.ID), fmt.Sprintf(consts.NatGatewayIDTemplate, config.networkResourceSubscriptionID(), config.ResourceGroup, *ng.Name)) {
+				if nrp.managedNATFamilies == nil {
+					nrp.managedNATFamilies = make(map[string][]string)
+				}
+				nrp.managedNATFamilies[strings.ToLower(*ng.Name)] = egressFamilies(len(ng.Properties.PublicIPAddressesV6)+len(ng.Properties.PublicIPPrefixesV6) != 0)
 			}
 		}
 	}
@@ -1256,7 +1263,7 @@ func fetchAzurePublicIPs(
 
 	pipNameToIP := make(map[string]string)
 	for _, pip := range pips {
-		if pip.Name != nil && pip.Properties != nil && pip.Properties.IPAddress != nil {
+		if pip != nil && pip.Name != nil && pip.Properties != nil && pip.Properties.IPAddress != nil {
 			pipNameToIP[strings.ToLower(*pip.Name)] = *pip.Properties.IPAddress
 		}
 	}
@@ -1272,11 +1279,83 @@ func fetchAzurePublicIPs(
 func pipNamesInAzureFromList(pips []*armnetwork.PublicIPAddress) *utilsets.IgnoreCaseSet {
 	names := utilsets.NewString()
 	for _, pip := range pips {
-		if pip.Name != nil {
+		if pip != nil && pip.Name != nil {
 			names.Insert(*pip.Name)
 		}
 	}
 	return names
+}
+
+// Seed only real operations before the workers start. The returned list excludes IPs
+// handed to a worker so the one-shot orphan cleanup cannot race that worker.
+func (dt *DiffTracker) seedEgressOperations(pods *v1.PodList, nats *utilsets.IgnoreCaseSet, ips []*armnetwork.PublicIPAddress) []*armnetwork.PublicIPAddress {
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	families := dt.NRPResources.managedNATFamilies
+	dt.NRPResources.managedNATFamilies = nil
+	for _, name := range dt.K8sResources.Egresses.UnsortedList() {
+		name = strings.ToLower(name)
+		if dt.isReservedServiceLocked(name) || dt.byoNATGateways[name] != "" {
+			continue
+		}
+		op := dt.pendingServiceOps[name]
+		if op == nil && dt.NRPResources.NATGateways.Has(name) {
+			op = newEgressOperation(name, egressFamilies(dt.clusterHasIPv6.Load()), StateCreated)
+			dt.pendingServiceOps[name] = op
+		}
+		if op == nil || op.Config.IsInbound {
+			continue
+		}
+		if known := families[name]; known != nil {
+			op.Config.OutboundConfig = &OutboundConfig{IPFamilies: known}
+		} else if dt.NRPResources.NATGateways.Has(name) || nats.Has(name) {
+			op.egressFamiliesPending = true
+		}
+		if op.State == StateNotStarted && nats.Has(name) {
+			op.waitForEgressVotes = true
+		}
+	}
+	if pods != nil {
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			op := dt.pendingServiceOps[podEgressGatewayName(pod)]
+			if op != nil && !op.Config.IsInbound && op.State == StateNotStarted &&
+				eligibleEgressConfigPod(pod) && hasEgressConfig(pod.Annotations) {
+				op.waitForEgressVotes = true
+			}
+		}
+	}
+	remaining := make([]*armnetwork.PublicIPAddress, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		pipName := derefString(ip.Name)
+		name, family, index, ok := outboundIPSlot(pipName)
+		if !ok {
+			remaining = append(remaining, ip)
+			continue
+		}
+		if dt.isReservedServiceLocked(name) || !ownsPublicIP(ip) ||
+			!strings.EqualFold(derefString(ip.ID), dt.config.managedPublicIPID(pipName)) {
+			continue
+		}
+		op := dt.pendingServiceOps[name]
+		if op == nil {
+			if dt.K8sResources.Egresses.Has(name) || dt.NRPResources.NATGateways.Has(name) || nats.Has(name) ||
+				ip.Properties != nil && (ip.Properties.NatGateway != nil || egressIPInUse(ip.Properties)) {
+				continue
+			}
+			op = newEgressOperation(name, nil, StateDeletionInProgress)
+			op.IsOrphan, op.egressIPCleanupOnly = true, true
+			dt.pendingServiceOps[name] = op
+			dt.triggerServiceUpdater()
+		}
+		if !op.Config.IsInbound {
+			op.egressIPs[family] |= 1 << (index - 1)
+		}
+	}
+	return remaining
 }
 
 // initializeDiffTrackerWithState creates a DiffTracker and populates initial state
@@ -1908,9 +1987,7 @@ func (dt *DiffTracker) reconcileServices(syncOps *SyncDiffTrackerReturnType, ser
 			}
 		}
 
-		// Startup must decide address families exactly as the runtime pod path does. Outbound has
-		// no update path, so a NAT Gateway created here without them stays single-stack for its
-		// whole life. Resolved once because it is a cluster property, not a per-identity one.
+		// New gateways follow the cluster. A recovered NAT keeps its existing families.
 		var outboundFamilies []string
 		if len(natAdditions) > 0 {
 			outboundFamilies = dt.outboundIPFamilies()

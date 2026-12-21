@@ -371,6 +371,154 @@ var _ = Describe("Container Load Balancer Outbound (NAT Gateway)", Label(slbTest
 		})
 	})
 
+	Context("managed public IP counts by pod consensus", Label("SLB-EgressPublicIPCount"), func() {
+		const v4 = consts.PodAnnotationServiceEgressGatewayPublicIPCount
+		const v6 = consts.PodAnnotationServiceEgressGatewayPublicIPCountIPv6
+
+		It("should resize only on a complete vote, keep the first addresses and release extras", func() {
+			identity := "counts-" + ns.Name[len(ns.Name)-5:]
+			dual := clusterHasIPv6Node(cs)
+			natID := byoNATGatewayARMID(resourceGroupName, outboundServiceName(identity))
+			defaultID := defaultOutboundNATGatewayID()
+			Expect(defaultID).NotTo(BeEmpty())
+			base := managedEgressPIPID(identity)
+			all := []string{natID, base, base + "-2", base + "-3"}
+			if dual {
+				all = append(all, base+"-v6", base+"-v6-2")
+			}
+			DeferCleanup(func() { eventuallyResourcesDeleted(all...) })
+			uids := createEgressPodsWith(cs, ns.Name, identity, 0, 3, map[string]string{v4: "2", egressIdleTimeoutAnnotation: "12"})
+			Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+			check := func(count, count6 int, minutes int32) egressIdleGatewayState {
+				var state egressIdleGatewayState
+				Eventually(func() error {
+					var err error
+					state, err = readRegisteredEgressGateway(cs, ns.Name, identity, natID)
+					if err != nil {
+						return err
+					}
+					if !dual {
+						count6 = 0
+					}
+					return managedCountStateErr(state, base, count, count6, minutes)
+				}, 6*time.Minute, defaultPollInterval).Should(Succeed())
+				Expect(egressPodsRegisteredErr(cs, ns.Name, identity, len(uids))).To(Succeed())
+				return state
+			}
+			first := check(2, 1, 12)
+			original := checkedEgressAddresses(first)
+			patch := func(i int, changes map[string]any) {
+				patchEgressAnnotations(cs, ns.Name, egressPodName(identity, i), changes)
+			}
+			change := map[string]any{v4: "3", egressIdleTimeoutAnnotation: "20"}
+			if dual {
+				change[v6] = "2"
+			}
+			for i := 0; i < 2; i++ {
+				patch(i, change)
+			}
+			eventuallyNamespaceEvent(cs, ns.Name, consts.ServiceEgressGatewayReasonConfigConflict, time.Minute)
+			Consistently(func() (egressIdleGatewayState, error) {
+				pods, err := cs.CoreV1().Pods(ns.Name).List(context.TODO(), metav1.ListOptions{LabelSelector: egressLabel + "=" + identity})
+				if err != nil {
+					return egressIdleGatewayState{}, err
+				}
+				addresses, err := rolloutVoterIPs(pods.Items, identity, uids, []string{"20", "20", "12"})
+				if err != nil {
+					return egressIdleGatewayState{}, err
+				}
+				for i := range pods.Items {
+					pod := &pods.Items[i]
+					want := "3"
+					if pod.UID == uids[2] {
+						want = "2"
+					}
+					if pod.Annotations[v4] != want {
+						return egressIdleGatewayState{}, fmt.Errorf("wrong count vote on %s", pod.Name)
+					}
+				}
+				if err := registeredEgressAddressesErr(identity, natID, addresses); err != nil {
+					return egressIdleGatewayState{}, err
+				}
+				return readEgressIdleGateway(natID)
+			}, 30*time.Second, defaultPollInterval).Should(Equal(first))
+
+			patch(2, map[string]any{v4: "17", egressIdleTimeoutAnnotation: "20"})
+			eventuallyNamespaceEvent(cs, ns.Name, consts.ServiceEgressGatewayReasonInvalidConfig, time.Minute)
+			consistentlyBlockedEgress(cs, ns.Name, identity, first)
+			patch(2, change)
+			grown := check(3, 2, 20)
+			grownAddresses := checkedEgressAddresses(grown)
+			for id, ip := range original {
+				Expect(grownAddresses[id]).To(Equal(ip))
+			}
+			Expect(expectEgressThroughNATGateway(cs, ns.Name, egressPodName(identity, 0), natID)).To(BeTrue(), "no observable egress through the managed gateway")
+			patch(0, map[string]any{v4: " 03 "})
+			consistentlyBlockedEgress(cs, ns.Name, identity, grown)
+			for i := range uids {
+				patch(i, map[string]any{v4: nil, v6: nil, egressIdleTimeoutAnnotation: nil})
+			}
+			final := check(1, 1, 4)
+			for id, ip := range checkedEgressAddresses(final) {
+				Expect(ip).To(Equal(original[id]))
+			}
+			extra := []string{base + "-2", base + "-3"}
+			if dual {
+				extra = append(extra, base+"-v6-2")
+			}
+			eventuallyResourcesDeleted(extra...)
+			Eventually(func() bool {
+				return namespaceHasEventContaining(cs, ns.Name, consts.ServiceEgressGatewayReasonConfigApplied, "idle timeout 4 minutes", "1 IPv4")
+			}, time.Minute, defaultPollInterval).Should(BeTrue())
+			Expect(expectEgressThroughNATGateway(cs, ns.Name, egressPodName(identity, 0), natID)).To(BeTrue())
+			Expect(defaultOutboundNATGatewayID()).To(Equal(defaultID))
+		})
+
+		It("should wait on conflicting first votes across restart and create the agreed gateway", func() {
+			if !IsCCMClusterConfigured() {
+				Skip("CCM cluster access is required for restart validation")
+			}
+			identity := "counts-start-" + ns.Name[len(ns.Name)-5:]
+			natID := byoNATGatewayARMID(resourceGroupName, outboundServiceName(identity))
+			base := managedEgressPIPID(identity)
+			DeferCleanup(func() { eventuallyResourcesDeleted(natID, base, base+"-2", base+"-3", base+"-v6") })
+			ccm, err := NewCCMClusterClient()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(restart.stop(context.TODO(), ccm)).To(Succeed())
+			createEgressPodsWith(cs, ns.Name, identity, 0, 2, map[string]string{v4: "3"})
+			createEgressPodsWith(cs, ns.Name, identity, 2, 1, map[string]string{v4: "2"})
+			Expect(utils.WaitPodsToBeReady(cs, ns.Name)).To(Succeed())
+			Expect(restart.restore(context.TODO())).To(Succeed())
+			eventuallyNamespaceEvent(cs, ns.Name, consts.ServiceEgressGatewayReasonConfigConflict, 2*time.Minute)
+			Consistently(func() error {
+				if err := outboundServiceGoneErr(identity); err != nil {
+					return err
+				}
+				return azureEgressResourcesAbsentErr(identity)
+			}, 30*time.Second, defaultPollInterval).Should(Succeed())
+			patchEgressAnnotations(cs, ns.Name, egressPodName(identity, 2), map[string]any{v4: "3"})
+			want6 := 0
+			if clusterHasIPv6Node(cs) {
+				want6 = 1
+			}
+			Eventually(func() error {
+				state, err := readRegisteredEgressGateway(cs, ns.Name, identity, natID)
+				if err != nil {
+					return err
+				}
+				return managedCountStateErr(state, base, 3, want6, 4)
+			}, 6*time.Minute, defaultPollInterval).Should(Succeed())
+			Expect(egressPodsRegisteredErr(cs, ns.Name, identity, 3)).To(Succeed())
+			if want6 == 0 {
+				before, err := readEgressIdleGateway(natID)
+				Expect(err).NotTo(HaveOccurred())
+				patchEgressAnnotations(cs, ns.Name, egressPodName(identity, 0), map[string]any{v6: "1", v4: "1"})
+				eventuallyNamespaceEvent(cs, ns.Name, consts.ServiceEgressGatewayReasonInvalidConfig, time.Minute)
+				consistentlyBlockedEgress(cs, ns.Name, identity, before)
+			}
+		})
+	})
+
 	It("should create NAT gateway and PIP for pods with egress label", func() {
 		const (
 			numPods    = 10
@@ -2273,6 +2421,7 @@ type egressIdleGatewayState struct {
 	ID, ETag, State, Link string
 	Idle                  *int32
 	IPv4, IPv6            []string
+	Tags                  map[string]string
 }
 
 func namespaceEventAbsentErr(cs clientset.Interface, namespace, reason string) error {
@@ -2321,11 +2470,12 @@ func TestNamespaceEventAbsentErr(t *testing.T) {
 	}
 }
 
+const egressGatewayQuery = "{ID:id,ETag:etag,State:properties.provisioningState,Idle:properties.idleTimeoutInMinutes," +
+	"IPv4:properties.publicIpAddresses[].id,IPv6:properties.publicIpAddressesV6[].id,Link:properties.serviceGateway.id,Tags:tags}"
+
 func readEgressIdleGateway(id string) (egressIdleGatewayState, error) {
 	var state egressIdleGatewayState
-	out, err := runAz("rest", "--method", "get", "--url", armURL(id), "--query",
-		"{ID:id,ETag:etag,State:properties.provisioningState,Idle:properties.idleTimeoutInMinutes,"+
-			"IPv4:properties.publicIpAddresses[].id,IPv6:properties.publicIpAddressesV6[].id,Link:properties.serviceGateway.id}", "-o", "json")
+	out, err := runAz("rest", "--method", "get", "--url", armURL(id), "--query", egressGatewayQuery, "-o", "json")
 	if err != nil {
 		return state, fmt.Errorf("reading egress NAT Gateway %s: %w: %s", id, err, out)
 	}
@@ -2423,6 +2573,59 @@ func eventuallyEgressIdleTimeout(id string, wanted int32) egressIdleGatewayState
 	return state
 }
 
+func managedEgressPIPID(identity string) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/publicIPAddresses/%s",
+		subscriptionID, resourceGroupName, PublicIPNameForEgress(identity))
+}
+
+func managedCountStateErr(state egressIdleGatewayState, base string, v4, v6 int, minutes int32) error {
+	if state.Tags[consts.ServiceGatewayManagedTagKey] != consts.ServiceGatewayManagedTagValue {
+		return fmt.Errorf("NAT Gateway %s lacks the managed marker", state.ID)
+	}
+	if state.Idle == nil || *state.Idle != minutes || !strings.EqualFold(state.Link, serviceGatewayResourceID()) {
+		return fmt.Errorf("NAT Gateway %s does not have the expected timeout %d or SGW link", state.ID, minutes)
+	}
+	for family, count := range []int{v4, v6} {
+		first, got := base, state.IPv4
+		if family == 1 {
+			first, got = base+"-v6", state.IPv6
+		}
+		want := make([]string, 0, count)
+		for i := 1; i <= count; i++ {
+			id := first
+			if i > 1 {
+				id = fmt.Sprintf("%s-%d", first, i)
+			}
+			want = append(want, id)
+		}
+		if !slices.Equal(got, canonicalEgressPublicIPIDs(want)) {
+			return fmt.Errorf("NAT Gateway %s public IPs %v, want %v", state.ID, got, want)
+		}
+	}
+	return nil
+}
+
+func checkedEgressAddresses(state egressIdleGatewayState) map[string]string {
+	addresses := make(map[string]string)
+	for _, id := range slices.Concat(state.IPv4, state.IPv6) {
+		out, err := runAz("rest", "--method", "get", "--url", armURL(id), "--query",
+			"{IP:properties.ipAddress,Tags:tags,NAT:properties.natGateway.id}", "-o", "json")
+		Expect(err).NotTo(HaveOccurred())
+		var ip struct {
+			IP, NAT string
+			Tags    map[string]string
+		}
+		Expect(json.Unmarshal(out, &ip)).To(Succeed())
+		Expect(ip.Tags).To(HaveKeyWithValue(consts.ServiceGatewayManagedTagKey, consts.ServiceGatewayManagedTagValue))
+		Expect(strings.EqualFold(ip.NAT, state.ID)).To(BeTrue(), "wrong NAT for %s: %s", id, ip.NAT)
+		parsed := net.ParseIP(ip.IP)
+		Expect(parsed).NotTo(BeNil(), id)
+		Expect(parsed.To4() != nil).To(Equal(slices.Contains(state.IPv4, id)))
+		addresses[id] = parsed.String()
+	}
+	return addresses
+}
+
 func managedEgressAttachmentsErr(state egressIdleGatewayState, pipID string, wantIPv6 bool) error {
 	wantV4 := []string{pipID}
 	var wantV6 []string
@@ -2434,6 +2637,30 @@ func managedEgressAttachmentsErr(state egressIdleGatewayState, pipID string, wan
 			state.ID, state.IPv4, state.IPv6, wantV4, wantV6)
 	}
 	return nil
+}
+
+func TestManagedCountState(t *testing.T) {
+	const base = "/subscriptions/sub/resourcegroups/rg/providers/microsoft.network/publicipaddresses/payments-natgw-pip"
+	for _, tc := range []struct {
+		name    string
+		v4, v6  []string
+		wantErr bool
+	}{
+		{"both families", []string{base, base + "-2"}, []string{base + "-v6"}, false},
+		{"duplicate", []string{base, base}, []string{base + "-v6"}, true},
+		{"skipped slot", []string{base, base + "-3"}, []string{base + "-v6"}, true},
+		{"family swapped", []string{base, base + "-v6"}, []string{base + "-2"}, true},
+		{"missing IPv6", []string{base, base + "-2"}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			minutes := int32(12)
+			state := egressIdleGatewayState{IPv4: tc.v4, IPv6: tc.v6, Idle: &minutes, Link: serviceGatewayResourceID(),
+				Tags: map[string]string{consts.ServiceGatewayManagedTagKey: consts.ServiceGatewayManagedTagValue}}
+			if err := managedCountStateErr(state, base, 2, 1, 12); (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+		})
+	}
 }
 
 func TestManagedEgressAttachments(t *testing.T) {
@@ -2621,12 +2848,16 @@ esac
 }
 
 func patchEgressIdleTimeout(cs clientset.Interface, namespace, name string, value *string) {
+	patchEgressAnnotations(cs, namespace, name, map[string]any{egressIdleTimeoutAnnotation: value})
+}
+
+func patchEgressAnnotations(cs clientset.Interface, namespace, name string, changes map[string]any) {
 	payload, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
-		"annotations": map[string]interface{}{egressIdleTimeoutAnnotation: value},
+		"annotations": changes,
 	}})
 	Expect(err).NotTo(HaveOccurred())
 	_, err = cs.CoreV1().Pods(namespace).Patch(context.TODO(), name, types.MergePatchType, payload, metav1.PatchOptions{})
-	Expect(err).NotTo(HaveOccurred(), "patching the idle timeout of %s/%s", namespace, name)
+	Expect(err).NotTo(HaveOccurred(), "patching the egress configuration of %s/%s", namespace, name)
 }
 
 var resourceGroupInIDRegexp = regexp.MustCompile(`(?i)/resourceGroups/([^/]+)/`)

@@ -497,7 +497,7 @@ func TestBuildOutboundServiceResources_Basic(t *testing.T) {
 		ServiceGatewayResourceName:    "test-sgw",
 	}
 
-	pips, natGw, servicesDTO := buildOutboundServiceResources("egress-uid-456-natgw", nil, dtConfig)
+	pips, natGw, servicesDTO := buildOutboundServiceResources("egress-uid-456-natgw", baseEgressConfig(false), dtConfig)
 	pip := pips[0]
 
 	// Verify PIP
@@ -1140,10 +1140,43 @@ func TestIdleTimeout_AdmissionAndBuildAgree(t *testing.T) {
 	}
 }
 
-// TestBuildOutboundServiceResources_DualStack pins the exact wire shape of a dual-stack egress
-// NAT Gateway: an IPv4 and an IPv6 Public IP, each with its version set, attached to the matching
-// NAT Gateway list. An IPv6 pod address registered against a gateway with no V6 public path has no
-// egress at all, and there is no outbound update path to correct it later.
+func TestNumberedOutboundPublicIPs(t *testing.T) {
+	for _, name := range []string{"payments-natgw-pip-1", "payments-natgw-pip-02", "payments-natgw-pip-17",
+		"payments-natgw-pip-v6-0", "payments-natgw-pip-2-v6", "payments-lb-pip-2", "default-natgw-pip-2"} {
+		_, ok := identityFromPublicIPName(name)
+		assert.False(t, ok, name)
+	}
+	name := outboundServiceName(strings.Repeat("a", 63))
+	config := testConfig()
+	config.NetworkResourceSubscriptionID = "network"
+	pips, nat, _ := buildOutboundServiceResources(name, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 3, IPv6Count: 16}, config)
+	assert.Equal(t, int32(12), *nat.Properties.IdleTimeoutInMinutes)
+	assert.Len(t, pips, 19)
+	assert.Len(t, nat.Properties.PublicIPAddresses, 3)
+	assert.Len(t, nat.Properties.PublicIPAddressesV6, 16)
+	assert.Equal(t, name+"-pip", *pips[0].Name)
+	assert.Equal(t, name+"-pip-3", *pips[2].Name)
+	assert.Equal(t, name+"-pip-v6", *pips[3].Name)
+	assert.Equal(t, name+"-pip-v6-16", *pips[18].Name)
+	for family, refs := range [][]*armnetwork.SubResource{nat.Properties.PublicIPAddresses, nat.Properties.PublicIPAddressesV6} {
+		for i, ref := range refs {
+			pip := pips[i]
+			if family == egressV6 {
+				pip = pips[3+i]
+			}
+			assert.True(t, ownsPublicIP(&pip))
+			assert.Equal(t, *pip.ID, *ref.ID)
+			assert.Contains(t, *ref.ID, "/subscriptions/network/")
+			assert.LessOrEqual(t, len(*pip.Name), 80)
+			owner, gotFamily, index, ok := outboundIPSlot(strings.ToUpper(*pip.Name))
+			assert.True(t, ok)
+			assert.Equal(t, name, owner)
+			assert.Equal(t, family, gotFamily)
+			assert.Equal(t, i+1, index)
+		}
+	}
+}
+
 func TestBuildOutboundServiceResources_DualStack(t *testing.T) {
 	const serviceName = "team-egress-natgw"
 	dtConfig := testConfig()
@@ -1169,9 +1202,7 @@ func TestBuildOutboundServiceResources_DualStack(t *testing.T) {
 	}
 
 	t.Run("dual-stack provisions both families", func(t *testing.T) {
-		pips, natGw, _ := buildOutboundServiceResources(serviceName, &OutboundConfig{
-			IPFamilies: []string{"IPv4", "IPv6"},
-		}, dtConfig)
+		pips, natGw, _ := buildOutboundServiceResources(serviceName, baseEgressConfig(true), dtConfig)
 
 		assert.Equal(t, map[string]string{
 			"team-egress-natgw-pip":    "IPv4",
@@ -1188,9 +1219,7 @@ func TestBuildOutboundServiceResources_DualStack(t *testing.T) {
 	})
 
 	t.Run("IPv4-only is unchanged", func(t *testing.T) {
-		pips, natGw, _ := buildOutboundServiceResources(serviceName, &OutboundConfig{
-			IPFamilies: []string{"IPv4"},
-		}, dtConfig)
+		pips, natGw, _ := buildOutboundServiceResources(serviceName, baseEgressConfig(false), dtConfig)
 
 		assert.Equal(t, map[string]string{"team-egress-natgw-pip": "IPv4"}, versions(pips))
 		assert.Equal(t, []string{"team-egress-natgw-pip"}, refNames(natGw.Properties.PublicIPAddresses))
@@ -1199,7 +1228,7 @@ func TestBuildOutboundServiceResources_DualStack(t *testing.T) {
 	})
 
 	t.Run("a nil config stays IPv4-only", func(t *testing.T) {
-		pips, natGw, _ := buildOutboundServiceResources(serviceName, nil, dtConfig)
+		pips, natGw, _ := buildOutboundServiceResources(serviceName, baseEgressConfig(outboundWantsIPv6(nil)), dtConfig)
 
 		assert.Equal(t, map[string]string{"team-egress-natgw-pip": "IPv4"}, versions(pips))
 		assert.Empty(t, natGw.Properties.PublicIPAddressesV6)

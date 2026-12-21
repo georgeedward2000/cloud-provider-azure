@@ -26,38 +26,72 @@ import (
 
 type egressConfig struct {
 	IdleTimeoutMinutes int32
+	IPv4Count          int
+	IPv6Count          int
 }
 
-func parseEgressConfig(annotations map[string]string) (egressConfig, error) {
-	minutes, err := parseEgressIdleTimeout(annotations)
-	return egressConfig{IdleTimeoutMinutes: minutes}, err
+func baseEgressConfig(ipv6 bool) egressConfig {
+	cfg := egressConfig{IdleTimeoutMinutes: consts.ServiceEgressGatewayIdleTimeoutDefaultMinutes, IPv4Count: 1}
+	if ipv6 {
+		cfg.IPv6Count = 1
+	}
+	return cfg
 }
 
-func parseEgressIdleTimeout(annotations map[string]string) (int32, error) {
+func parseEgressConfig(annotations map[string]string, ipv6 bool) (egressConfig, error) {
 	var unknown string
 	for key := range annotations {
-		if isEgressConfigAnnotation(key) && key != consts.PodAnnotationServiceEgressGatewayIdleTimeout {
-			if unknown == "" || key < unknown {
-				unknown = key
-			}
+		switch key {
+		case consts.PodAnnotationServiceEgressGatewayIdleTimeout, consts.PodAnnotationServiceEgressGatewayPublicIPCount,
+			consts.PodAnnotationServiceEgressGatewayPublicIPCountIPv6:
+			continue
+		}
+		if isEgressConfigAnnotation(key) && (unknown == "" || key < unknown) {
+			unknown = key
 		}
 	}
 	if unknown != "" {
-		return 0, fmt.Errorf("unknown egress configuration annotation %q", unknown)
+		return egressConfig{}, fmt.Errorf("unknown egress configuration annotation %q", unknown)
 	}
-	raw, present := annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout]
-	if !present {
-		return consts.ServiceEgressGatewayIdleTimeoutDefaultMinutes, nil
+	cfg := baseEgressConfig(ipv6)
+	if raw, ok := annotations[consts.PodAnnotationServiceEgressGatewayIdleTimeout]; ok {
+		minutes, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+		if err != nil || minutes < int64(consts.ServiceEgressGatewayIdleTimeoutMinMinutes) ||
+			minutes > int64(consts.ServiceEgressGatewayIdleTimeoutMaxMinutes) {
+			return egressConfig{}, fmt.Errorf("%s must be an integer from %d to %d minutes, got %q",
+				consts.PodAnnotationServiceEgressGatewayIdleTimeout,
+				consts.ServiceEgressGatewayIdleTimeoutMinMinutes,
+				consts.ServiceEgressGatewayIdleTimeoutMaxMinutes, raw)
+		}
+		cfg.IdleTimeoutMinutes = int32(minutes)
 	}
-	minutes, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
-	if err != nil || minutes < int64(consts.ServiceEgressGatewayIdleTimeoutMinMinutes) ||
-		minutes > int64(consts.ServiceEgressGatewayIdleTimeoutMaxMinutes) {
-		return 0, fmt.Errorf("%s must be an integer from %d to %d minutes, got %q",
-			consts.PodAnnotationServiceEgressGatewayIdleTimeout,
-			consts.ServiceEgressGatewayIdleTimeoutMinMinutes,
-			consts.ServiceEgressGatewayIdleTimeoutMaxMinutes, raw)
+	for _, key := range []string{consts.PodAnnotationServiceEgressGatewayPublicIPCount, consts.PodAnnotationServiceEgressGatewayPublicIPCountIPv6} {
+		raw, ok := annotations[key]
+		if !ok {
+			continue
+		}
+		count, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || count < 1 || count > consts.ServiceEgressGatewayPublicIPCountMax {
+			return egressConfig{}, fmt.Errorf("%s must be an integer from 1 to %d, got %q", key, consts.ServiceEgressGatewayPublicIPCountMax, raw)
+		}
+		if key == consts.PodAnnotationServiceEgressGatewayPublicIPCount {
+			cfg.IPv4Count = count
+		} else if ipv6 {
+			cfg.IPv6Count = count
+		} else {
+			return egressConfig{}, fmt.Errorf("%s requires an IPv6 egress gateway", key)
+		}
 	}
-	return int32(minutes), nil
+	return cfg, nil
+}
+
+func hasEgressConfig(annotations map[string]string) bool {
+	for key := range annotations {
+		if isEgressConfigAnnotation(key) {
+			return true
+		}
+	}
+	return false
 }
 
 func isEgressConfigAnnotation(key string) bool {

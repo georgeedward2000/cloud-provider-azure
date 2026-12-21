@@ -1229,13 +1229,17 @@ func (dt *DiffTracker) podWantsEgressLocked(pod *v1.Pod) bool {
 		!dt.isReservedServiceLocked(identity)
 }
 
+func (dt *DiffTracker) outboundMayHaveReachedNRPLocked(name string) bool {
+	op := dt.pendingServiceOps[name]
+	return (op != nil && !op.egressIPCleanupOnly && op.State != StateNotStarted) ||
+		dt.NRPResources.NATGateways.Has(name) || dt.serviceHasLocationsInNRP(name)
+}
+
 func (dt *DiffTracker) queuePodServiceCleanupLocked(serviceName string) bool {
 	if !dt.isOutboundIdentityLocked(serviceName) || dt.outboundServiceHasLiveOrBufferedPodLocked(serviceName) {
 		return false
 	}
-	op := dt.pendingServiceOps[serviceName]
-	if !dt.NRPResources.NATGateways.Has(serviceName) && !dt.serviceHasLocationsInNRP(serviceName) &&
-		(op == nil || op.State == StateNotStarted) {
+	if !dt.outboundMayHaveReachedNRPLocked(serviceName) {
 		return false
 	}
 	dt.markOutboundServiceForDeletionLocked(serviceName)

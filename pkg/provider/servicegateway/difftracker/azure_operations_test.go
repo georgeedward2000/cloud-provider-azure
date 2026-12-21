@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/natgatewayclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/natgatewayclient/mock_natgatewayclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/publicipaddressclient/mock_publicipaddressclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient/mock_servicegatewayclient"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/servicegatewayclient"
@@ -916,6 +917,77 @@ func TestPublicIPConditionalDeletion(t *testing.T) {
 	}
 }
 
+func TestManagedEgressPublicIPDeletionNotFound(t *testing.T) {
+	const name = "payments-natgw"
+	for _, tc := range []struct {
+		name      string
+		poll      bool
+		readback  int
+		wantError bool
+	}{
+		{name: "resource already gone"},
+		{name: "poll missing and IP gone", poll: true, readback: http.StatusNotFound},
+		{name: "poll missing and IP remains", poll: true, readback: http.StatusOK, wantError: true},
+		{name: "poll missing and IP unreadable", poll: true, readback: http.StatusForbidden, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			ips, _, _ := buildOutboundServiceResources(name, egressConfig{IdleTimeoutMinutes: 4, IPv4Count: 2}, cfg)
+			pip, err := createdEgressIP(t.Context(), "rg", *ips[1].Name, ips[1])
+			assert.NoError(t, err)
+			body, err := json.Marshal(pip)
+			assert.NoError(t, err)
+			var methods []string
+			transport := armNetworkTransportFunc(func(req *http.Request) (*http.Response, error) {
+				methods = append(methods, req.Method)
+				res := &http.Response{Request: req, Header: http.Header{"Content-Type": {"application/json"}}, StatusCode: http.StatusNotFound, Body: http.NoBody}
+				if req.URL.Path == "/operations/pip-delete" {
+					assert.Equal(t, http.MethodGet, req.Method)
+					return res, nil
+				}
+				assert.Equal(t, *pip.ID, req.URL.Path)
+				switch req.Method {
+				case http.MethodGet:
+					assert.Empty(t, req.Header.Get("If-Match"))
+					res.StatusCode = tc.readback
+					if len(methods) == 1 || tc.readback == http.StatusOK {
+						res.StatusCode = http.StatusOK
+						res.Body = io.NopCloser(bytes.NewReader(body))
+					}
+				case http.MethodDelete:
+					assert.Equal(t, *pip.Etag, req.Header.Get("If-Match"))
+					if tc.poll {
+						res.StatusCode = http.StatusAccepted
+						res.Header.Set("Azure-AsyncOperation", "https://management.azure.com/operations/pip-delete")
+					}
+				}
+				return res, nil
+			})
+			client, err := publicipaddressclient.New(cfg.networkResourceSubscriptionID(), fakeCredential{}, &arm.ClientOptions{
+				ClientOptions: azcore.ClientOptions{Transport: transport},
+			})
+			if !assert.NoError(t, err) {
+				return
+			}
+			factory := mock_azclient.NewMockClientFactory(gomock.NewController(t))
+			factory.EXPECT().GetPublicIPAddressClient().Return(client).AnyTimes()
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = cfg, factory
+			err = dt.cleanupEgressIP(t.Context(), name, *pip.Name, egressV4, nil)
+			if tc.wantError {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			want := []string{http.MethodGet, http.MethodDelete}
+			if tc.poll {
+				want = append(want, http.MethodGet, http.MethodGet)
+			}
+			assert.Equal(t, want, methods)
+		})
+	}
+}
+
 func TestInboundPublicIPWithdrawalPreservesOwnershipAndVersion(t *testing.T) {
 	const address = "20.1.2.3"
 	for _, tc := range []struct {
@@ -1052,6 +1124,8 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 			id := fmt.Sprintf(consts.NatGatewayIDTemplate, cfg.networkResourceSubscriptionID(), cfg.ResourceGroup, serviceName)
 			live := byoNATGateway(serviceName)
 			live.ID = ptr.To(id)
+			live.Properties.PublicIPAddresses[0].ID = ptr.To(cfg.managedPublicIPID(PublicIPName(serviceName)))
+			live.Properties.PublicIPAddressesV6[0].ID = ptr.To(cfg.managedPublicIPID(PublicIPNameV6(serviceName)))
 			live.Tags[consts.ServiceGatewayManagedTagKey] = ptr.To(consts.ServiceGatewayManagedTagValue)
 			live.Properties.ServiceGateway = &armnetwork.SubResource{ID: ptr.To(cfg.ServiceGatewayResourceID())}
 			live.Properties.IdleTimeoutInMinutes = ptr.To[int32](4)
@@ -1149,15 +1223,22 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 			sgw := mock_servicegatewayclient.NewMockInterface(ctrl)
 			factory.EXPECT().GetNatGatewayClient().Return(client).AnyTimes()
 			factory.EXPECT().GetServiceGatewayClient().Return(sgw).AnyTimes()
+			if mode == "failed-provisioning" {
+				pip := mock_publicipaddressclient.NewMockInterface(ctrl)
+				factory.EXPECT().GetPublicIPAddressClient().Return(pip).AnyTimes()
+				ips, _, _ := buildOutboundServiceResources(serviceName, baseEgressConfig(true), cfg)
+				expectAttachedPublicIPs(pip, ips, live.ID)
+			}
 			sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
 				Return([]*armnetwork.ServiceGatewayService{egressRegistration(serviceName, id)}, nil).AnyTimes()
 			dt := newTestDiffTracker()
 			dt.config, dt.networkClientFactory = cfg, factory
+			dt.clusterHasIPv6.Store(true)
 			dt.egressPodInformer = newEgressIdleTestInformer(t, egressIdleTestPod("member", "idle-wire", "12"))
 			seedEgressIdleTestVotes(t, dt)
 			dt.NRPResources.NATGateways.Insert(serviceName)
 			dt.queueEgressConfig(serviceName)
-			changed, _, err := dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
+			changed, _, err := dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 1, IPv6Count: 1})
 			if mode == "missing-etag" {
 				assert.ErrorContains(t, err, fmt.Sprintf("managed NAT Gateway %q was read without a usable ETag", serviceName))
 				assert.False(t, changed)
@@ -1173,11 +1254,11 @@ func TestEgressIdleTimeoutConditionalWrites(t *testing.T) {
 			}
 			assert.Equal(t, 1, puts, "the SDK must not hide an ambiguous write behind an automatic retry")
 			if mode == "stale-etag" || mode == "applied-but-response-failed" || mode == "failed-provisioning" {
-				changed, _, err = dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12})
+				changed, _, err = dt.updateEgressConfig(context.Background(), serviceName, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 1, IPv6Count: 1})
 				assert.NoError(t, err)
 				wantRetryWrite := mode != "applied-but-response-failed"
 				assert.Equal(t, wantRetryWrite, changed)
-				assert.Equal(t, 2, gets, "the controller must read the actual state before retrying")
+				assert.Equal(t, 2+wantedCalls(mode == "failed-provisioning"), gets, "reread on retry and recheck after validating repair attachments")
 				assert.Equal(t, 1+wantedCalls(wantRetryWrite), puts)
 				assert.Equal(t, armnetwork.ProvisioningStateSucceeded, *live.Properties.ProvisioningState)
 			}

@@ -1245,6 +1245,76 @@ func TestReconcileEgressPodUpdate_SolePodIPReplacementKeepsNATGateway(t *testing
 	assert.Contains(t, got.Finalizers, ServiceGatewayPodCleanupFinalizer)
 }
 
+func TestReconcileEgressPodUpdate_BufferedAddressReplacement(t *testing.T) {
+	const service = "payments-natgw"
+	for _, tc := range []struct {
+		name     string
+		creating bool
+		complete bool
+		gone     bool
+	}{
+		{name: "retained allocations"},
+		{name: "creation in flight", creating: true},
+		{name: "creation completes during lookup", creating: true, complete: true},
+		{name: "pod gone before readmission", gone: true},
+		{name: "pod gone when creation completes", creating: true, complete: true, gone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := egressIdleTestPod("member", "payments", "12")
+			old.Finalizers = []string{ServiceGatewayPodCleanupFinalizer}
+			next := old.DeepCopy()
+			next.Status.PodIP = "10.0.0.3"
+			next.Status.PodIPs[0].IP = next.Status.PodIP
+			kube := fake.NewSimpleClientset(next)
+			dt := newTestDiffTracker()
+			dt.kubeClient = kube
+			dt.AddPodWithUID(service, "test/member", string(old.UID), old.Status.HostIP, old.Status.PodIP)
+			op := dt.pendingServiceOps[service]
+			op.egressIPs = egressIPSlots{3, 0}
+			if tc.creating {
+				op.State = StateCreationInProgress
+				inFlight := op.Config
+				op.InFlightConfig = &inFlight
+			}
+			kube.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if tc.complete {
+					dt.NRPResources.NATGateways.Insert(service)
+					dt.OnServiceCreationComplete(service, true, nil)
+					assert.False(t, dt.outboundPodExistsLocked(service, old.Status.HostIP, old.Status.PodIP))
+				}
+				if tc.gone {
+					return true, nil, apierrors.NewNotFound(v1.Resource("pods"), old.Name)
+				}
+				return false, nil, nil
+			})
+
+			dt.reconcileEgressPodUpdate(old, next)
+			assert.Same(t, op, dt.pendingServiceOps[service])
+			assert.Equal(t, egressIPSlots{3, 0}, op.egressIPs)
+			if tc.gone {
+				assert.Empty(t, dt.pendingPods[service])
+				dt.CheckPendingServiceDeletions()
+				assert.Equal(t, StateDeletionInProgress, op.State)
+				return
+			}
+			assert.NotContains(t, dt.pendingServiceDeletions, service)
+			if tc.complete {
+				assert.Equal(t, StateCreated, op.State)
+				assert.True(t, dt.outboundPodExistsLocked(service, next.Status.HostIP, next.Status.PodIP))
+				return
+			}
+			if tc.creating {
+				assert.Equal(t, StateCreationInProgress, op.State)
+			} else {
+				assert.Equal(t, StateNotStarted, op.State)
+			}
+			if assert.Len(t, dt.pendingPods[service], 1) {
+				assert.Equal(t, next.Status.PodIP, dt.pendingPods[service][0].Address)
+			}
+		})
+	}
+}
+
 // TestEgressPodUpdateActions verifies the pure UPDATE decision function directly: for each pod
 // transition it must report whether the pod has to be removed from its old gateway and/or (re-)added
 // to its current one. Driving egressPodUpdateActions itself (rather than a mock informer) keeps this

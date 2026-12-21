@@ -181,7 +181,6 @@ func TestBuildInboundServiceResources_LongServiceName(t *testing.T) {
 }
 
 func TestBuildOutboundServiceResources_NilConfig(t *testing.T) {
-	// OutboundConfig is currently not used but test nil handling
 	dtConfig := Config{
 		SubscriptionID:             "test-sub",
 		ResourceGroup:              "test-rg",
@@ -189,7 +188,7 @@ func TestBuildOutboundServiceResources_NilConfig(t *testing.T) {
 		ServiceGatewayResourceName: "test-sgw",
 	}
 
-	pips, natGw, servicesDTO := buildOutboundServiceResources("egress-123", nil, dtConfig)
+	pips, natGw, servicesDTO := buildOutboundServiceResources("egress-123", baseEgressConfig(outboundWantsIPv6(nil)), dtConfig)
 	pip := pips[0]
 
 	// Should create resources even with nil config
@@ -1703,6 +1702,245 @@ func TestCheckInitializationComplete_InProgressOpBlocksCompletion(t *testing.T) 
 	assert.Equal(t, int32(1), atomic.LoadInt32(&dt.isInitializing), "isInitializing must stay set while work is pending")
 }
 
+func TestInitializeDefersAnnotatedEgress(t *testing.T) {
+	const name = "payments-natgw"
+	for _, key := range []string{consts.PodAnnotationServiceEgressGatewayPublicIPCount, consts.PodAnnotationServiceEgressGatewayIdleTimeout, consts.PodLabelServiceEgressGateway + "-typo"} {
+		t.Run(key, func(t *testing.T) {
+			clients := newInitClients(t, nil, nil)
+			plain := egressIdleTestPod("a", "payments", "")
+			plain.Spec.NodeName = "node"
+			configured := egressIdleTestPod("b", "PAYMENTS", "")
+			configured.Namespace, configured.Spec.NodeName = "other", "node"
+			configured.Status.PodIP = "10.0.0.3"
+			configured.Status.PodIPs = []v1.PodIP{{IP: configured.Status.PodIP}}
+			configured.Annotations = map[string]string{key: "1"}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			dt, err := InitializeFromCluster(ctx, testConfig(), clients.factory, clients.factory, &nsgTestCloud{}, fake.NewSimpleClientset(plain, configured))
+			if !assert.NoError(t, err) {
+				return
+			}
+			dt.mu.Lock()
+			defer dt.mu.Unlock()
+			op := dt.pendingServiceOps[name]
+			if !assert.NotNil(t, op) {
+				return
+			}
+			assert.True(t, dt.InitialSyncDone)
+			assert.True(t, op.waitForEgressVotes)
+			assert.Equal(t, StateNotStarted, op.State)
+			assert.Zero(t, clients.provisionings.Load())
+			assert.False(t, dt.NRPResources.NATGateways.Has(name))
+			assert.True(t, dt.K8sResources.Egresses.Has(name))
+			assert.False(t, dt.isServiceReadyToSync(name, false))
+		})
+	}
+}
+
+func TestEgressStartupHandoff(t *testing.T) {
+	const name = "payments-natgw"
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%t", keep), func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.config = testConfig()
+			pod := egressIdleTestPod("a", "payments", "12")
+			pod.Spec.NodeName = "node"
+			dt.K8sResources.Egresses.Insert(name)
+			op := newEgressOperation(name, egressFamilies(false), StateNotStarted)
+			dt.pendingServiceOps[name] = op
+			assert.NoError(t, dt.updateK8sPodLocked(UpdatePodInputType{PodOperation: Add, PublicOutboundIdentity: name,
+				PodKey: "test/a", PodUID: string(pod.UID), Location: pod.Status.HostIP, Address: pod.Status.PodIP}))
+			ips, _, _ := buildOutboundServiceResources(name, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 2}, dt.config)
+			left := dt.seedEgressOperations(&v1.PodList{Items: []v1.Pod{*pod}}, utilsets.NewString(), []*armnetwork.PublicIPAddress{&ips[1]})
+			assert.Empty(t, left)
+			assert.True(t, op.waitForEgressVotes)
+			assert.Equal(t, egressIPSlots{2, 0}, op.egressIPs)
+			dt.egressPodInformer = newEgressIdleTestInformer(t)
+			if keep {
+				next := pod.DeepCopy()
+				next.UID = "replacement"
+				assert.NoError(t, dt.egressPodInformer.GetStore().Add(next))
+				dt.observeEgressConfigPod(next, false)
+				dt.AddPodWithUID(name, "test/a", string(next.UID), next.Status.HostIP, next.Status.PodIP)
+			}
+			dt.finishEgressVoteSyncLocked()
+			assert.Empty(t, dt.pendingPods[name])
+			assert.Equal(t, egressIPSlots{2, 0}, op.egressIPs)
+			if keep {
+				assert.False(t, op.waitForEgressVotes)
+				assert.Equal(t, StateNotStarted, op.State)
+				assert.Equal(t, "replacement", dt.K8sResources.Nodes[pod.Status.HostIP].Pods[pod.Status.PodIP].OutboundPodUID)
+			} else {
+				assert.Equal(t, StateDeletionInProgress, op.State)
+				assert.False(t, dt.outboundServiceHasLiveOrBufferedPodLocked(name))
+			}
+		})
+	}
+}
+
+func TestEgressRestartUsesGatewayFamilies(t *testing.T) {
+	const name = "payments-natgw"
+	for _, dual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gatewayIPv6=%t", dual), func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.config = testConfig()
+			dt.K8sResources.Egresses.Insert(name)
+			dt.NRPResources.NATGateways.Insert(name)
+			dt.clusterHasIPv6.Store(!dual)
+			m := newOutboundMocks(gomock.NewController(t))
+			_, nat, _ := buildOutboundServiceResources(name, baseEgressConfig(dual), dt.config)
+			nat.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			m.nat.EXPECT().List(gomock.Any(), "rg").Return([]*armnetwork.NatGateway{&nat}, nil)
+			nats, err := fetchAzureNATGateways(t.Context(), dt.config, m.factory, &dt.NRPResources)
+			assert.NoError(t, err)
+			dt.seedEgressOperations(nil, nats, nil)
+			assert.Nil(t, dt.NRPResources.managedNATFamilies)
+			assert.Equal(t, dual, outboundWantsIPv6(dt.pendingServiceOps[name].Config.OutboundConfig))
+			pod := egressIdleTestPod("member", "payments", "12")
+			pod.Annotations[consts.PodAnnotationServiceEgressGatewayPublicIPCountIPv6] = "1"
+			vote, err := dt.egressVoteForPodLocked(pod)
+			assert.Equal(t, dual, err == nil)
+			assert.Equal(t, !dual, vote.Invalid)
+		})
+	}
+}
+
+func TestEgressMissingStartupFamilyEvidence(t *testing.T) {
+	const name = "payments-natgw"
+	for _, dual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("liveDual=%t", dual), func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = testConfig(), m.factory
+			dt.K8sResources.Egresses.Insert(name)
+			dt.NRPResources.NATGateways.Insert(name)
+			dt.clusterHasIPv6.Store(!dual)
+			dt.seedEgressOperations(nil, utilsets.NewString(name), nil)
+			pod := egressIdleTestPod("member", "payments", "4")
+			pod.Annotations[consts.PodAnnotationServiceEgressGatewayPublicIPCountIPv6] = "1"
+			dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
+			rec := record.NewFakeRecorder(10)
+			dt.SetEventRecorder(rec)
+			seedEgressIdleTestVotes(t, dt)
+			dt.queueEgressConfig(name)
+			assert.Empty(t, rec.Events)
+			_, nat, _ := buildOutboundServiceResources(name, baseEgressConfig(dual), dt.config)
+			nat.Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+			m.nat.EXPECT().Get(gomock.Any(), "rg", name, nil).Return(&nat, nil).Times(1 + wantedCalls(dual))
+			m.sgw.EXPECT().GetServices(gomock.Any(), "rg", "sgw").
+				Return([]*armnetwork.ServiceGatewayService{egressRegistration(name, *nat.ID)}, nil).Times(1 + wantedCalls(dual))
+			assert.NoError(t, dt.reconcileEgressConfig(t.Context(), name))
+			assert.False(t, dt.pendingServiceOps[name].egressFamiliesPending)
+			assert.Equal(t, dual, outboundWantsIPv6(dt.pendingServiceOps[name].Config.OutboundConfig))
+			got := strings.Join(drainEvents(rec), " ")
+			if dual {
+				assert.Contains(t, got, consts.ServiceEgressGatewayReasonConfigApplied)
+				assert.NotContains(t, got, consts.ServiceEgressGatewayReasonInvalidConfig)
+			} else {
+				assert.Contains(t, got, consts.ServiceEgressGatewayReasonInvalidConfig)
+				assert.NotContains(t, got, consts.ServiceEgressGatewayReasonConfigApplied)
+			}
+		})
+	}
+}
+
+func TestNumberedOrphanCleanup(t *testing.T) {
+	const name = "payments-natgw"
+	for _, scenario := range []string{"retry", "revive", "withdraw", "withdraw without addresses"} {
+		t.Run(scenario, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = testConfig(), m.factory
+			ips, _, _ := buildOutboundServiceResources(name, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 2}, dt.config)
+			ip, err := createdEgressIP(t.Context(), "rg", *ips[1].Name, ips[1])
+			assert.NoError(t, err)
+			assert.Empty(t, dt.seedEgressOperations(nil, utilsets.NewString(), []*armnetwork.PublicIPAddress{ip}))
+			op := dt.pendingServiceOps[name]
+			if !assert.NotNil(t, op) {
+				return
+			}
+			assert.True(t, op.egressIPCleanupOnly)
+			m.pip.EXPECT().Get(gomock.Any(), "rg", *ip.Name, nil).Return(ip, nil).Times(2)
+			m.pip.EXPECT().Delete(gomock.Any(), "rg", *ip.Name).Return(errors.New("locked"))
+			u := newTestServiceUpdater(dt)
+			u.onComplete = dt.OnServiceCreationComplete
+			u.processBatch()
+			u.wg.Wait()
+			assert.Equal(t, 1, op.RetryCount)
+			assert.Equal(t, egressIPSlots{2, 0}, op.egressIPs)
+			if scenario != "retry" {
+				dt.AddPodWithUID(name, "test/replacement", "new", "10.0.0.1", "10.0.0.2")
+			}
+			if strings.HasPrefix(scenario, "withdraw") {
+				var result DeletePodResult
+				if scenario == "withdraw" {
+					result = dt.DeletePod(name, "10.0.0.1", []string{"10.0.0.2"}, "test", "replacement", "new")
+				} else {
+					result = dt.DeletePodWithoutAddresses(name, "test", "replacement", "new")
+				}
+				assert.Equal(t, PodFinalizerDecisionReleaseNoDrain, result.FinalizerDecision)
+				assert.Empty(t, dt.pendingPodDeletions)
+			}
+			if scenario != "revive" {
+				op.NextRetryAt = time.Time{}
+				m.pip.EXPECT().Delete(gomock.Any(), "rg", *ip.Name).Return(nil)
+			}
+			u.processBatch()
+			u.wg.Wait()
+			if scenario == "revive" {
+				assert.Equal(t, StateNotStarted, op.State)
+				assert.False(t, op.egressIPCleanupOnly)
+				assert.Equal(t, egressIPSlots{2, 0}, op.egressIPs)
+			} else {
+				assert.NotContains(t, dt.pendingServiceOps, name)
+			}
+		})
+	}
+}
+
+func TestNumberedOrphanWaitsForPodAdmission(t *testing.T) {
+	const name = "payments-natgw"
+	for _, phase := range []string{"ahead of callback", "before buffering", "left during handoff"} {
+		t.Run(phase, func(t *testing.T) {
+			m := newOutboundMocks(gomock.NewController(t))
+			dt := newTestDiffTracker()
+			dt.config, dt.networkClientFactory = testConfig(), m.factory
+			ips, _, _ := buildOutboundServiceResources(name, egressConfig{IdleTimeoutMinutes: 4, IPv4Count: 2}, dt.config)
+			ip, err := createdEgressIP(t.Context(), "rg", *ips[1].Name, ips[1])
+			assert.NoError(t, err)
+			dt.seedEgressOperations(nil, utilsets.NewString(), []*armnetwork.PublicIPAddress{ip})
+			pod := egressIdleTestPod("replacement", "payments", "12")
+			pod.Annotations[consts.PodAnnotationServiceEgressGatewayPublicIPCount] = "2"
+			dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
+			dt.egressVotesReady = true
+			if phase != "ahead of callback" {
+				dt.observeEgressConfigPod(pod, false)
+			}
+			if phase == "left during handoff" {
+				dt.AddPodWithUID(name, "test/replacement", string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
+			}
+			m.pip.EXPECT().Get(gomock.Any(), "rg", *ip.Name, nil).Return(ip, nil).MaxTimes(1)
+			u := newTestServiceUpdater(dt)
+			u.onComplete = func(name string, success bool, err error) {
+				if phase == "left during handoff" {
+					assert.NoError(t, dt.egressPodInformer.GetStore().Delete(pod))
+					dt.observeEgressConfigPod(pod, false)
+					dt.DeletePod(name, pod.Status.HostIP, []string{pod.Status.PodIP}, "test", pod.Name, string(pod.UID))
+				}
+				dt.OnServiceCreationComplete(name, success, err)
+			}
+			u.processBatch()
+			u.wg.Wait()
+			if assert.Contains(t, dt.pendingServiceOps, name) {
+				op := dt.pendingServiceOps[name]
+				assert.True(t, op.egressIPCleanupOnly)
+				assert.Equal(t, egressIPSlots{2, 0}, op.egressIPs)
+			}
+			assert.Equal(t, 0, len(dt.pendingPodDeletions))
+		})
+	}
+}
+
 func TestCheckInitializationComplete_RejectedCreationDoesNotBlockCompletion(t *testing.T) {
 	const serviceName = "egress-rejected"
 	initializing := func(op *ServiceOperationState) *DiffTracker {
@@ -2998,7 +3236,7 @@ func TestReconcileServices_OutboundAdditionsCarryClusterIPFamilies(t *testing.T)
 		if op.Config.OutboundConfig != nil {
 			families = op.Config.OutboundConfig.IPFamilies
 		}
-		pips, nat, _ := buildOutboundServiceResources(serviceName, op.Config.OutboundConfig, dt.config)
+		pips, nat, _ := buildOutboundServiceResources(serviceName, baseEgressConfig(outboundWantsIPv6(op.Config.OutboundConfig)), dt.config)
 		return families, len(nat.Properties.PublicIPAddressesV6) > 0, len(pips)
 	}
 
@@ -4986,7 +5224,9 @@ func TestRecoverUnregisteredBYOLinks(t *testing.T) {
 				pods.Items = append(pods.Items, *pod)
 			}
 			if tc.active {
-				pods.Items = append(pods.Items, *egressTestPod("active", "active-uid", strings.ToUpper(raw), byoNATGatewayRG))
+				active := egressTestPod("active", "active-uid", strings.ToUpper(raw), byoNATGatewayRG)
+				active.Status = v1.PodStatus{Phase: v1.PodPending}
+				pods.Items = append(pods.Items, *active)
 			}
 			m := newOutboundMocks(gomock.NewController(t))
 			if tc.wantReads > 0 {
@@ -5078,6 +5318,7 @@ func TestInitializeFromClusterRecoversUnregisteredBYOLinks(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		registered     bool
+		detachedIP     bool
 		noAddresses    bool
 		completed      bool
 		dualStack      bool
@@ -5088,6 +5329,7 @@ func TestInitializeFromClusterRecoversUnregisteredBYOLinks(t *testing.T) {
 		emptyLabel     bool
 	}{
 		{name: "successful link before failed registration"},
+		{name: "unregistered link with a detached managed IP", detachedIP: true},
 		{name: "addresses already cleared", noAddresses: true},
 		{name: "completed member", completed: true},
 		{name: "dual-stack member", dualStack: true},
@@ -5129,7 +5371,6 @@ func TestInitializeFromClusterRecoversUnregisteredBYOLinks(t *testing.T) {
 			m.factory.EXPECT().GetLoadBalancerClient().Return(lb).AnyTimes()
 			lb.EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
 			m.nat.EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
-			m.pip.EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
 			var locations []*armnetwork.ServiceGatewayAddressLocationResponse
 			if tc.unlabelled {
 				locations = []*armnetwork.ServiceGatewayAddressLocationResponse{{
@@ -5258,6 +5499,26 @@ func TestInitializeFromClusterRecoversUnregisteredBYOLinks(t *testing.T) {
 			mu.Lock()
 			recovering = true
 			mu.Unlock()
+			var pips []*armnetwork.PublicIPAddress
+			if tc.detachedIP {
+				ips, _, _ := buildOutboundServiceResources(identity, egressConfig{IdleTimeoutMinutes: 4, IPv4Count: 2}, cfg)
+				ip, err := createdEgressIP(ctx, "rg", *ips[1].Name, ips[1])
+				assert.NoError(t, err)
+				pips = append(pips, ip)
+				m.pip.EXPECT().Get(gomock.Any(), "rg", *ip.Name, nil).Return(ip, nil)
+				m.pip.EXPECT().Delete(gomock.Any(), "rg", *ip.Name).DoAndReturn(func(context.Context, string, string) error {
+					mu.Lock()
+					defer mu.Unlock()
+					assert.Empty(t, natGatewayServiceGatewayID(gateway), "unlink the BYO gateway before managed cleanup")
+					current, err := kube.CoreV1().Pods("ns").Get(ctx, "pod", metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					assert.True(t, hasPodFinalizer(current), "the finalizer must cover managed cleanup")
+					return nil
+				})
+			}
+			m.pip.EXPECT().List(gomock.Any(), "rg").Return(pips, nil).Times(1)
 			restarted, err := InitializeFromCluster(ctx, cfg, m.factory, m.factory, &nsgTestCloud{}, kube)
 			if restarted != nil {
 				defer cleanupOnError(restarted)

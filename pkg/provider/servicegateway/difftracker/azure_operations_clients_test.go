@@ -782,20 +782,18 @@ func TestInitializeFromCluster_ReusesFetchedPIPListForOrphanCleanup(t *testing.T
 	mockSGW.EXPECT().GetServices(gomock.Any(), "rg", "sgw").Return(nil, nil).AnyTimes()
 	mockSGW.EXPECT().GetAddressLocations(gomock.Any(), "rg", "sgw").Return(nil, nil).AnyTimes()
 	mockSGW.EXPECT().UpdateAddressLocations(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	mockSGW.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockSGW.EXPECT().UpdateServices(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	mockLB.EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
 	mockNAT.EXPECT().List(gomock.Any(), "rg").Return(nil, nil).AnyTimes()
 
 	// A single detached PIP (no IPConfiguration) that no Kubernetes object or NRP entry claims.
 	// List returns a NON-NIL slice: init must reuse it and never call List again, which is what
-	// the Times(1) below pins. The PIP is an orphan, so the sweep deletes it.
+	// the Times(1) below pins. The IP-only operation must not unregister a service.
 	const orphanPIP = "leftover-natgw-pip"
-	pips := []*armnetwork.PublicIPAddress{{
-		Name:       ptr.To(orphanPIP),
-		Etag:       ptr.To(`W/"pip-version"`),
-		Tags:       managedResourceTags(),
-		Properties: &armnetwork.PublicIPAddressPropertiesFormat{},
-	}}
+	managed, _, _ := buildOutboundServiceResources("leftover-natgw", baseEgressConfig(false), testConfig())
+	managed[0].Etag = ptr.To(`W/"pip-version"`)
+	managed[0].Properties.ProvisioningState = ptr.To(armnetwork.ProvisioningStateSucceeded)
+	pips := []*armnetwork.PublicIPAddress{&managed[0]}
 	mockPIP.EXPECT().List(gomock.Any(), "rg").Return(pips, nil).Times(1)
 	mockPIP.EXPECT().Get(gomock.Any(), "rg", orphanPIP, nil).Return(pips[0], nil).Times(1)
 	mockPIP.EXPECT().Delete(gomock.Any(), "rg", orphanPIP).Return(nil).Times(1)

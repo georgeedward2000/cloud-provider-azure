@@ -154,14 +154,57 @@ func TestParseEgressIdleTimeout(t *testing.T) {
 		{name: "unknown configuration", annotations: map[string]string{key: "10", consts.PodLabelServiceEgressGateway + "-typo": "value"}, wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := parseEgressIdleTimeout(test.annotations)
+			got, err := parseEgressConfig(test.annotations, false)
 			if test.wantError {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
 			}
-			assert.Equal(t, test.want, got)
+			assert.Equal(t, test.want, got.IdleTimeoutMinutes)
 		})
+	}
+}
+
+func TestEgressCountVotes(t *testing.T) {
+	v4, v6 := consts.PodAnnotationServiceEgressGatewayPublicIPCount, consts.PodAnnotationServiceEgressGatewayPublicIPCountIPv6
+	for _, invalid := range []string{"", " ", "0", "-1", "17", "1.5", "0x10", "99999999999999999999"} {
+		for _, key := range []string{v4, v6} {
+			_, err := parseEgressConfig(map[string]string{key: invalid}, true)
+			assert.ErrorContains(t, err, key)
+		}
+	}
+	_, err := parseEgressConfig(map[string]string{v6: "1"}, false)
+	assert.ErrorContains(t, err, v6)
+	_, err = parseEgressConfig(map[string]string{v4: "1", consts.PodLabelServiceEgressGateway + "-public-ip-ids": "id"}, true)
+	assert.ErrorContains(t, err, "unknown")
+
+	a := egressIdleTestPod("a", "payments", "12")
+	a.Annotations[v4] = " 016 "
+	b := egressIdleTestPod("b", "PAYMENTS", "012")
+	b.Namespace = "other"
+	b.Annotations[v4], b.Annotations[v6] = "16", "01"
+	dt := newTestDiffTracker()
+	dt.clusterHasIPv6.Store(true)
+	dt.egressPodInformer = newEgressIdleTestInformer(t, a, b)
+	seedEgressIdleTestVotes(t, dt)
+	name := outboundServiceName("payments")
+	cfg, err := dt.egressVotes.agreed(name)
+	assert.NoError(t, err)
+	assert.Equal(t, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 16, IPv6Count: 1}, cfg)
+	for _, value := range []string{"16", "0"} {
+		updated := b.DeepCopy()
+		updated.Annotations[v6] = value
+		assert.NoError(t, dt.egressPodInformer.GetStore().Update(updated))
+		_, err = dt.currentEgressVotersLocked(name, false)
+		assert.Error(t, err, "a pending count callback must invalidate the old membership")
+		dt.observeEgressConfigPod(updated, false)
+		_, err = dt.egressVotes.agreed(name)
+		if value == "0" {
+			assert.ErrorIs(t, err, errInvalidEgressVotes)
+		} else {
+			assert.ErrorIs(t, err, errEgressConfigConflict)
+		}
+		assert.Equal(t, 2, dt.egressVotes.byIdentity[name].pods)
 	}
 }
 
@@ -197,9 +240,9 @@ func TestEgressVoteConsensus(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var votes egressConfigVotes
 			for _, pod := range test.pods {
-				minutes, err := parseEgressIdleTimeout(pod.Annotations)
+				cfg, err := parseEgressConfig(pod.Annotations, false)
 				votes.set(pod.Namespace+"/"+pod.Name, egressPodVote{
-					UID: pod.UID, Identity: "payments", Config: egressConfig{IdleTimeoutMinutes: minutes}, Invalid: err != nil,
+					UID: pod.UID, Identity: "payments", Config: cfg, Invalid: err != nil,
 				})
 			}
 			got, err := votes.agreed("payments")
@@ -316,7 +359,7 @@ func FuzzEgressVoteCounters(f *testing.F) {
 			case 0, 1:
 				vote := egressPodVote{
 					UID: uid, Identity: fmt.Sprintf("identity-%d", data[i+1]%4),
-					Config:  egressConfig{IdleTimeoutMinutes: int32(4 + data[i+2]%117)},
+					Config:  egressConfig{IdleTimeoutMinutes: int32(4 + data[i+2]%117), IPv4Count: 1 + int(data[i+1]>>4), IPv6Count: int(data[i+3] >> 4)},
 					Invalid: data[i+3]%4 == 1,
 				}
 				votes.set(key, vote)
@@ -391,23 +434,30 @@ func BenchmarkEgressVoteCounters(b *testing.B) {
 
 type egressIdleTestInformer struct {
 	cache.SharedIndexInformer
-	store  cache.Store
-	synced bool
+	store   cache.Store
+	indexer cache.Indexer
+	synced  bool
 }
 
-func (i *egressIdleTestInformer) GetStore() cache.Store { return i.store }
-func (i *egressIdleTestInformer) HasSynced() bool       { return i.synced }
+func (i *egressIdleTestInformer) GetStore() cache.Store     { return i.store }
+func (i *egressIdleTestInformer) GetIndexer() cache.Indexer { return i.indexer }
+func (i *egressIdleTestInformer) HasSynced() bool           { return i.synced }
 
 func newEgressIdleTestInformer(t *testing.T, pods ...*v1.Pod) *egressIdleTestInformer {
 	t.Helper()
-	informer := cache.NewSharedIndexInformer(nil, &v1.Pod{}, 0, cache.Indexers{egressGatewayIndex: egressGatewayIndexFunc})
+	return new(DiffTracker).newEgressIdleTestInformer(t, pods...)
+}
+
+func (dt *DiffTracker) newEgressIdleTestInformer(t *testing.T, pods ...*v1.Pod) *egressIdleTestInformer {
+	t.Helper()
+	informer := cache.NewSharedIndexInformer(nil, &v1.Pod{}, 0, cache.Indexers{egressGatewayIndex: dt.egressGatewayIndexFunc})
 	store := informer.GetStore()
 	for _, pod := range pods {
 		if err := store.Add(pod); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return &egressIdleTestInformer{SharedIndexInformer: informer, store: store, synced: true}
+	return &egressIdleTestInformer{SharedIndexInformer: informer, store: store, indexer: informer.GetIndexer(), synced: true}
 }
 
 func seedEgressIdleTestVotes(t *testing.T, dt *DiffTracker) {
@@ -480,7 +530,7 @@ func TestEgressIdleMembers(t *testing.T) {
 				}
 				config, voteErr := dt.egressVotes.agreed(serviceName)
 				assert.NoError(t, voteErr)
-				assert.Equal(t, egressConfig{IdleTimeoutMinutes: 12}, config)
+				assert.Equal(t, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 1}, config)
 				assert.Equal(t, pod.UID, dt.egressVotes.byPod["test/member"].UID)
 			} else {
 				assert.Empty(t, members)
@@ -551,7 +601,7 @@ func TestEgressVotersRequireGatewayIndex(t *testing.T) {
 	unindexed := cache.NewSharedIndexInformer(nil, &v1.Pod{}, 0, cache.Indexers{})
 	assert.NoError(t, unindexed.GetStore().Add(pod))
 	dt := newTestDiffTracker()
-	dt.egressPodInformer = &egressIdleTestInformer{SharedIndexInformer: unindexed, store: unindexed.GetStore(), synced: true}
+	dt.egressPodInformer = &egressIdleTestInformer{SharedIndexInformer: unindexed, store: unindexed.GetStore(), indexer: unindexed.GetIndexer(), synced: true}
 	seedEgressIdleTestVotes(t, dt)
 	members, err := dt.currentEgressVotersLocked(name, true)
 	assert.Error(t, err)
@@ -686,7 +736,7 @@ func TestEgressVoteCacheCoherence(t *testing.T) {
 			dt.mu.Unlock()
 			assert.Equal(t, test.wantError, err != nil, "coherence error: %v", err)
 			assert.NoError(t, voteErr)
-			assert.Equal(t, egressConfig{IdleTimeoutMinutes: 12}, agreed, "validation must not rebuild the counters")
+			assert.Equal(t, egressConfig{IdleTimeoutMinutes: 12, IPv4Count: 1}, agreed, "validation must not rebuild the counters")
 		})
 	}
 }
@@ -3178,6 +3228,38 @@ func TestAddPod_SeparatesSameRawInboundIdentity(t *testing.T) {
 	assert.Equal(t, 1, ctlBuffered, "control: the egress pod must be buffered for its own service")
 }
 
+func TestEgressRevivalBeforeOrphanDrain(t *testing.T) {
+	const name = "payments-natgw"
+	for _, dual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gatewayIPv6=%t", dual), func(t *testing.T) {
+			dt := newTestDiffTracker()
+			dt.clusterHasIPv6.Store(!dual)
+			dt.NRPResources.managedNATFamilies = map[string][]string{name: egressFamilies(dual)}
+			dt.NRPResources.Locations["10.0.0.1"] = NRPLocation{Addresses: map[string]NRPAddress{
+				"10.0.0.9": {Services: utilsets.NewString(name)},
+			}}
+			dt.DeleteService(name, false, true)
+			dt.seedEgressOperations(nil, utilsets.NewString(name), nil)
+			op := dt.pendingServiceOps[name]
+			assert.Equal(t, StateDeletionPending, op.State)
+
+			pod := egressIdleTestPod("next", "payments", "12")
+			dt.AddPodWithUID(name, "test/next", string(pod.UID), pod.Status.HostIP, pod.Status.PodIP)
+			assert.NotContains(t, dt.GetSyncLocationsAddresses().Locations[pod.Status.HostIP].Addresses, pod.Status.PodIP)
+			assert.Empty(t, dt.serviceUpdaterTrigger)
+			dt.egressPodInformer = newEgressIdleTestInformer(t, pod)
+			dt.observeEgressConfigPod(pod, false)
+			dt.finishEgressVoteSyncLocked()
+			vote, err := dt.egressVotes.agreed(name)
+			assert.NoError(t, err)
+			assert.Equal(t, baseEgressConfig(dual).IPv6Count, vote.IPv6Count)
+			assert.Equal(t, StateNotStarted, op.State)
+			assert.False(t, op.waitForEgressVotes)
+			assert.Len(t, dt.serviceUpdaterTrigger, 1)
+		})
+	}
+}
+
 // TestAddPod_DoesNotReviveOutboundServiceWhoseDeleteWasAttempted pins that the revive only fires
 // while nothing has been dispatched to Azure. deleteOutboundService is not transactional: on failure
 // it still deletes the NAT Gateway and Public IP, so reviving would publish pods to a gateway that
@@ -3185,7 +3267,7 @@ func TestAddPod_SeparatesSameRawInboundIdentity(t *testing.T) {
 func TestAddPod_DoesNotReviveOutboundServiceWhoseDeleteWasAttempted(t *testing.T) {
 	newTrackerWithPendingDelete := func(retryCount int) *DiffTracker {
 		dt := newTestDiffTracker()
-
+		dt.NRPResources.NATGateways.Insert("egress")
 		dt.pendingServiceOps["egress"] = &ServiceOperationState{
 			ServiceName: "egress",
 			Config:      NewOutboundServiceConfig("egress", nil),
